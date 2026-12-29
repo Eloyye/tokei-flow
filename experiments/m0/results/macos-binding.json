@@ -1,0 +1,1 @@
+{"os": "darwin", "arch": "arm64", "python": "3.15.2", "free_threaded": false, "direct_ns": [63.5, 92.9], "round_trip_ns": [94.0, 282.2], "typed_errors": true, "release": true}

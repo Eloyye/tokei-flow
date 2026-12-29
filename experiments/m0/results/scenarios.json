@@ -1,0 +1,287 @@
+{
+  "coverage": [
+    {
+      "case": "split",
+      "grid": "relative",
+      "required": [
+        100,
+        104,
+        108,
+        111,
+        112,
+        116,
+        120
+      ],
+      "missing": [
+        111
+      ],
+      "exact_only": 7,
+      "sparse": 1
+    },
+    {
+      "case": "split",
+      "grid": "global",
+      "required": [
+        100,
+        104,
+        108,
+        111,
+        112,
+        116,
+        120
+      ],
+      "missing": [
+        111
+      ],
+      "exact_only": 7,
+      "sparse": 1
+    },
+    {
+      "case": "resize",
+      "grid": "relative",
+      "required": [
+        101,
+        105,
+        109,
+        113,
+        117,
+        120
+      ],
+      "missing": [
+        101,
+        105,
+        109,
+        113,
+        117
+      ],
+      "exact_only": 6,
+      "sparse": 5
+    },
+    {
+      "case": "resize",
+      "grid": "global",
+      "required": [
+        101,
+        104,
+        108,
+        112,
+        116,
+        120
+      ],
+      "missing": [
+        101
+      ],
+      "exact_only": 6,
+      "sparse": 1
+    },
+    {
+      "case": "merge",
+      "grid": "relative",
+      "required": [
+        100,
+        104,
+        108,
+        112,
+        116,
+        120
+      ],
+      "missing": [
+        112,
+        116
+      ],
+      "exact_only": 6,
+      "sparse": 2
+    },
+    {
+      "case": "merge",
+      "grid": "global",
+      "required": [
+        100,
+        104,
+        108,
+        112,
+        116,
+        120
+      ],
+      "missing": [],
+      "exact_only": 6,
+      "sparse": 0
+    }
+  ],
+  "lifecycle": [
+    [
+      "subscribe",
+      1,
+      "A",
+      "left",
+      1,
+      1,
+      []
+    ],
+    [
+      "subscribe",
+      1,
+      "A",
+      "right",
+      1,
+      1,
+      []
+    ],
+    [
+      "detach",
+      1,
+      "A",
+      "left",
+      1,
+      1,
+      []
+    ],
+    [
+      "edit",
+      2,
+      "B",
+      "right",
+      2,
+      2,
+      []
+    ],
+    [
+      "edit",
+      3,
+      "A",
+      "right",
+      3,
+      3,
+      []
+    ],
+    [
+      "complete",
+      2,
+      "B",
+      "",
+      2,
+      3,
+      []
+    ],
+    [
+      "complete",
+      1,
+      "A",
+      "",
+      1,
+      3,
+      []
+    ],
+    [
+      "complete",
+      3,
+      "A",
+      "",
+      3,
+      3,
+      [
+        3
+      ]
+    ],
+    [
+      "subscribe",
+      4,
+      "C",
+      "left",
+      4,
+      4,
+      [
+        3
+      ]
+    ],
+    [
+      "detach",
+      4,
+      "C",
+      "left",
+      4,
+      4,
+      [
+        3
+      ]
+    ],
+    [
+      "complete",
+      4,
+      "C",
+      "",
+      4,
+      4,
+      [
+        3
+      ]
+    ],
+    [
+      "subscribe",
+      5,
+      "D",
+      "left",
+      5,
+      5,
+      [
+        3
+      ]
+    ],
+    [
+      "fail",
+      5,
+      "D",
+      "",
+      5,
+      5,
+      [
+        3
+      ]
+    ],
+    [
+      "poll",
+      5,
+      "D",
+      "left",
+      5,
+      5,
+      [
+        3
+      ]
+    ],
+    [
+      "retry",
+      5,
+      "D",
+      "left",
+      6,
+      6,
+      [
+        3
+      ]
+    ],
+    [
+      "retry",
+      5,
+      "D",
+      "right",
+      6,
+      6,
+      [
+        3
+      ]
+    ],
+    [
+      "complete",
+      5,
+      "D",
+      "",
+      6,
+      6,
+      [
+        3,
+        6
+      ]
+    ]
+  ]
+}

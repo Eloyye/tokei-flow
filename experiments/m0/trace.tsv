@@ -1,0 +1,14 @@
+edit	calibration	shot	repeats	model	desired_player	actual_player	flight	event	reason
+open	20	1	1	1	7	7	miss	miss	initial
+poll	20	1	1	1	7	7	hit	hit	unchanged
+bounce	20	2	1	1	7	7	miss	hit	shot
+undo	20	1	1	1	7	7	hit	hit	shot
+repeat	20	1	2	1	7	7	hit	miss	repeats
+equivalent-fit	21	1	2	1	7	7	hit	hit	pruned
+move	22	1	2	1	7	7	miss	miss	geometry
+anchor	22	1	2	1	8	7	deferred	deferred	player
+bounce-pending	22	3	2	1	8	7	deferred	deferred	shot
+pending-poll	22	3	2	1	8	7	deferred	deferred	unchanged
+complete	22	3	2	1	8	8	miss	miss	player
+switch	22	3	2	2	8	8	miss	miss	model
+restore	22	3	2	1	8	8	hit	hit	model

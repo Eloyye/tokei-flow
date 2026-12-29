@@ -1,0 +1,13 @@
+[package]
+name = "m0-comparison"
+edition = "2024"
+version = "0.0.0"
+publish = false
+
+[workspace]
+members = ["binding"]
+default-members = ["."]
+
+[dependencies]
+petgraph = { version = "0.8", default-features = false, features = ["std"] }
+salsa = { version = "0.29", default-features = false, features = ["macros","inventory"] }

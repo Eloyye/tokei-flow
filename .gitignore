@@ -1,0 +1,27 @@
+# Local settings and credentials
+.DS_Store
+.idea/
+.vscode/
+.env
+.env.*
+!.env.example
+
+# Builds and test environments
+target/
+dist/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local application data and media
+*.duckdb
+*.duckdb.wal
+*.sqlite
+*.sqlite3
+*.mp4
+*.mov
+*.mkv

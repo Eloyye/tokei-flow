@@ -1,0 +1,1 @@
+{"os": "linux", "arch": "x86_64", "python": "3.15.3", "free_threaded": false, "direct_ns": [108.2, 169.0], "round_trip_ns": [224.3, 355.6], "typed_errors": true, "release": true}

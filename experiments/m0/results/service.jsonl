@@ -1,0 +1,10 @@
+{"probe": "roundtrip", "segments": 1, "event_count": 5, "changed_events": 3, "immediate_equal": true, "reload_equal": false, "max_delta": {"court_x": 1.238170597162025e-07, "court_y": 5.839557495335157e-07}}
+{"probe": "roundtrip", "segments": 16, "event_count": 80, "changed_events": 48, "immediate_equal": true, "reload_equal": false, "max_delta": {"court_x": 1.238170597162025e-07, "court_y": 5.839557495335157e-07}}
+{"probe": "roundtrip", "segments": 17, "event_count": 85, "changed_events": 51, "immediate_equal": false, "reload_equal": false, "max_delta": {"court_x": 1.238170597162025e-07, "court_y": 5.839557495335157e-07}}
+{"segments": 1, "event_preview_slots": 0, "cold_ms": 9.3739, "l2_bytes_100": 0, "process_peak_bytes": 182435840, "starts_100": 100, "p50_ms": 8.4639, "p95_ms": 8.6466, "flight": {"first_ms": 273.377, "p50_ms": 0.1856, "p95_ms": 0.2089, "fits_including_two_edits_and_undo": 3}}
+{"segments": 1, "event_preview_slots": 16, "cold_ms": 9.5366, "l2_bytes_100": 0, "process_peak_bytes": 182435840, "starts_100": 0, "p50_ms": 0.073, "p95_ms": 0.0872, "flight": {"first_ms": 272.7776, "p50_ms": 0.1842, "p95_ms": 0.2194, "fits_including_two_edits_and_undo": 3}}
+{"segments": 8, "event_preview_slots": 0, "cold_ms": 75.9525, "l2_bytes_100": 0, "process_peak_bytes": 182435840, "starts_100": 800, "p50_ms": 70.7988, "p95_ms": 94.6642}
+{"segments": 8, "event_preview_slots": 16, "cold_ms": 98.93, "l2_bytes_100": 0, "process_peak_bytes": 182435840, "starts_100": 0, "p50_ms": 0.6106, "p95_ms": 0.7586}
+{"segments": 24, "event_preview_slots": 0, "cold_ms": 269.8781, "l2_bytes_100": 10301000, "process_peak_bytes": 182435840, "starts_100": 2400, "p50_ms": 230.2295, "p95_ms": 241.994}
+{"segments": 24, "event_preview_slots": 16, "cold_ms": 223.2811, "l2_bytes_100": 10301000, "process_peak_bytes": 182435840, "starts_100": 2400, "p50_ms": 239.411, "p95_ms": 304.248}
+{"segments": 24, "event_preview_slots": 32, "cold_ms": 232.5788, "l2_bytes_100": 10301000, "process_peak_bytes": 182435840, "starts_100": 0, "p50_ms": 17.9205, "p95_ms": 19.0831}
