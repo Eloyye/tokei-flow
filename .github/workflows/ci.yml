@@ -73,6 +73,29 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: cargo doc --locked --workspace --no-deps --all-features
 
+  wheel:
+    name: Clean wheel and conformance (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python: ["3.10", "3.15"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Confirm initial platform
+        run: |
+          python -c 'import platform as p; assert (p.system(), p.machine()) in [("Linux", "x86_64"), ("Darwin", "arm64")]'
+      - uses: Swatinem/rust-cache@v2
+      - name: Build wheel and run installed tests, example and both CLIs
+        run: |
+          python -m pip install maturin==1.17.3
+          python python/check_wheel.py
+
   extended-verification:
     name: Extended proptest, Kani proofs, and informational coverage
     runs-on: ubuntu-latest

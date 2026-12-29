@@ -20,9 +20,21 @@ from ._native import (
 )
 
 __all__ = [
-    "ABSENT", "UNAVAILABLE", "BlockedError", "CallbackError", "ConflictError",
-    "Engine", "EvaluationError", "ExternalRef", "GraphBuilder", "GraphError",
-    "IdentityError", "ResultHandle", "TokeiFlowError", "failed", "pending",
+    "ABSENT",
+    "UNAVAILABLE",
+    "BlockedError",
+    "CallbackError",
+    "ConflictError",
+    "Engine",
+    "EvaluationError",
+    "ExternalRef",
+    "GraphBuilder",
+    "GraphError",
+    "IdentityError",
+    "ResultHandle",
+    "TokeiFlowError",
+    "failed",
+    "pending",
 ]
 
 ABSENT = _native.State.absent()
@@ -33,8 +45,16 @@ failed = _native.State.failed
 _Function = TypeVar("_Function", bound=Callable[..., Any])
 _Version = tuple[int, int, int]
 _Force = Literal["none", "target", "subgraph"]
-_TYPES = {bool: "bool", int: "int", float: "float", str: "str", bytes: "bytes",
-          list: "list", dict: "dict", ExternalRef: "external_ref"}
+_TYPES = {
+    bool: "bool",
+    int: "int",
+    float: "float",
+    str: "str",
+    bytes: "bytes",
+    list: "list",
+    dict: "dict",
+    ExternalRef: "external_ref",
+}
 
 
 def _schema(ty: type) -> str:
@@ -78,10 +98,12 @@ class GraphBuilder:
         if len(version) != 3 or any(type(n) is not int for n in version):
             raise TypeError("expected a (major, minor, patch) tuple of integers")
         self._builder.register(
-            kind, version,
+            kind,
+            version,
             {k: _schema(v) for k, v in inputs.items()},
             {k: _schema(v) for k, v in (optional or {}).items()},
-            _schema(output), cache,
+            _schema(output),
+            cache,
         )
         self._functions[kind] = function
         return function
@@ -97,11 +119,18 @@ class GraphBuilder:
         cache: bool = True,
     ) -> Callable[[_Function], _Function]:
         """Decorator equivalent of register. The original function stays callable."""
+
         def decorate(function: _Function) -> _Function:
             return self.register(
-                kind, function, version=version, inputs=inputs, output=output,
-                optional=optional, cache=cache,
+                kind,
+                function,
+                version=version,
+                inputs=inputs,
+                output=output,
+                optional=optional,
+                cache=cache,
             )
+
         return decorate
 
     def add_node(
@@ -151,6 +180,10 @@ class Engine:
     def inspect_graph(self) -> dict[str, Any]:
         """Return structural metadata without input, parameter or result values."""
         return self._native.inspect_graph()
+
+    def export_graph(self) -> str:
+        """Encode the structural graph for offline inspection with tokeiflow inspect."""
+        return self._native.export_graph()
 
     def inspect_catalog(self) -> dict[str, Any]:
         """Return cached evidence metadata without payloads."""

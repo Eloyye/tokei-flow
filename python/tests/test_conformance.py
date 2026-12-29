@@ -33,7 +33,11 @@ class Conformance(TestCase):
         graph.add_node("C", "abs", {"x": "A"})
         graph.add_node("D", "plus", {"x": "C", "y": "B"})
         engine = graph.build()
-        states = {"absent": tf.ABSENT, "pending": tf.pending("1"), "failed": tf.failed("bad", "oops")}
+        states = {
+            "absent": tf.ABSENT,
+            "pending": tf.pending("1"),
+            "failed": tf.failed("bad", "oops"),
+        }
         for step in fixture["steps"]:
             with self.subTest(step=step):
                 calls.clear()
@@ -53,7 +57,9 @@ class Conformance(TestCase):
                 result = engine.evaluate("D")
                 self.assertEqual(calls, step["calls"])
                 self.assertEqual(result.value, step["value"])
-                self.assertEqual(result.value, abs(step["a"]) + (0 if step["b"] == "absent" else step["b"]))
+                self.assertEqual(
+                    result.value, abs(step["a"]) + (0 if step["b"] == "absent" else step["b"])
+                )
                 ids = fixture["identity_v1"][str(result.value)]
                 self.assertEqual(result.artifact_id, ids["artifact"])
                 self.assertEqual(result.computation_key, ids["key"])

@@ -342,6 +342,10 @@ impl NativeEngine {
         metadata(py, &self.inner.inspect_graph())
     }
 
+    fn export_graph(&self) -> PyResult<String> {
+        tokeiflow_inspect::export(self.inner.inspect_graph()).map_err(PyValueError::new_err)
+    }
+
     fn inspect_catalog(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         metadata(py, &self.inner.inspect_catalog())
     }
@@ -391,8 +395,15 @@ impl ResultHandle {
     }
 }
 
+#[pyfunction]
+fn cli(py: Python<'_>, args: Vec<String>) -> PyResult<String> {
+    py.detach(move || tokeiflow_inspect::run(args))
+        .map_err(PyValueError::new_err)
+}
+
 #[pymodule(name = "_native")]
 fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_function(wrap_pyfunction!(cli, m)?)?;
     m.add_class::<Builder>()?;
     m.add_class::<State>()?;
     m.add_class::<ResultHandle>()?;

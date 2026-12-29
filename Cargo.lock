@@ -575,6 +575,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokeiflow-inspect"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "proptest",
+ "serde",
+ "serde_json",
+ "tokeiflow",
+]
+
+[[package]]
 name = "tokeiflow-python"
 version = "0.1.0-alpha.1"
 dependencies = [
@@ -582,6 +592,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokeiflow",
+ "tokeiflow-inspect",
 ]
 
 [[package]]

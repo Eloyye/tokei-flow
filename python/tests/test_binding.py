@@ -22,8 +22,16 @@ def unary(function, value=2, *, output=int, cache=True):
 
 class Values(TestCase):
     def test_round_trip(self):
-        for value in [True, -(2**63), 2**63 - 1, -0.0, "⏱", b"\x00\xfe",
-                      [None, True, 1, 2.0, b"a", {"key": "🕘"}], {"x": [1]}]:
+        for value in [
+            True,
+            -(2**63),
+            2**63 - 1,
+            -0.0,
+            "⏱",
+            b"\x00\xfe",
+            [None, True, 1, 2.0, b"a", {"key": "🕘"}],
+            {"x": [1]},
+        ]:
             with self.subTest(value=value):
                 engine = unary(lambda x: x, value, output=type(value))
                 source = engine.evaluate("source")
@@ -51,9 +59,14 @@ class Values(TestCase):
         cyclic = []
         cyclic.append(cyclic)
         for value, error in [
-            (2**63, OverflowError), (None, TypeError), (object(), TypeError),
-            ({1: "bad key"}, TypeError), (cyclic, ValueError), ([""] * 16_384, ValueError),
-            (b"x" * (2**20 + 1), ValueError), ([float("nan")], tf.IdentityError),
+            (2**63, OverflowError),
+            (None, TypeError),
+            (object(), TypeError),
+            ({1: "bad key"}, TypeError),
+            (cyclic, ValueError),
+            ([""] * 16_384, ValueError),
+            (b"x" * (2**20 + 1), ValueError),
+            ([float("nan")], tf.IdentityError),
         ]:
             with self.subTest(error=error), self.assertRaises(error):
                 tf.GraphBuilder().add_input("x", int, value)
@@ -85,8 +98,10 @@ class Values(TestCase):
         handle = engine.evaluate("result")
         self.assertIs(hosts[handle.value], payload)
         self.assertEqual(handle.value.digest, digest)
-        self.assertNotEqual(handle.artifact_id, unary(lambda x: x, digest, output=bytes)
-                            .evaluate("result").artifact_id)
+        self.assertNotEqual(
+            handle.artifact_id,
+            unary(lambda x: x, digest, output=bytes).evaluate("result").artifact_id,
+        )
         engine.set_input("source", tf.ExternalRef(digest))
         self.assertEqual(engine.evaluate("result").explanation["executed_count"], 0)
         engine.set_input("source", tf.ExternalRef(bytes(32)))
@@ -101,11 +116,13 @@ class Values(TestCase):
 
 class Registration(TestCase):
     def test_graph_errors(self):
-        for bindings, error in [({"x": "out"}, "CycleDetected"),
-                                ({"x": "missing"}, "DanglingDependency"),
-                                ({"x": "text"}, "IncompatiblePortSchema"),
-                                ({"x": None}, "RequiredPortCannotBeAbsent"),
-                                ({}, "MissingRequiredPort")]:
+        for bindings, error in [
+            ({"x": "out"}, "CycleDetected"),
+            ({"x": "missing"}, "DanglingDependency"),
+            ({"x": "text"}, "IncompatiblePortSchema"),
+            ({"x": None}, "RequiredPortCannotBeAbsent"),
+            ({}, "MissingRequiredPort"),
+        ]:
             graph = tf.GraphBuilder()
             graph.add_input("text", str, "s")
             graph.register("f", lambda x: x, version=V1, inputs={"x": int}, output=int)
@@ -119,8 +136,9 @@ class Registration(TestCase):
     def test_duplicate_port_and_bad_declarations(self):
         graph = tf.GraphBuilder()
         with self.assertRaises(tf.GraphError):
-            graph.register("f", lambda x: x, version=V1, inputs={"x": int},
-                           optional={"x": int}, output=int)
+            graph.register(
+                "f", lambda x: x, version=V1, inputs={"x": int}, optional={"x": int}, output=int
+            )
         with self.assertRaises(TypeError):
             graph.add_input("a", object)
         with self.assertRaises(TypeError):
@@ -132,15 +150,22 @@ class Registration(TestCase):
         graph = tf.GraphBuilder(workspace="demo")
         graph.add_input("secret", str, "private-input")
 
-        @graph.computation("label", version=(1, 2, 3), inputs={"s": str},
-                           optional={"note": str}, output=str)
+        @graph.computation(
+            "label", version=(1, 2, 3), inputs={"s": str}, optional={"note": str}, output=str
+        )
         def label(s, prefix, note):
             return prefix + s + (note or "")
 
         self.assertEqual(label("a", "b", None), "ba")
         for name, scope in [("a", None), ("b", None), ("c", ("segment", "42"))]:
-            graph.add_node(name, "label", {"s": "secret"}, params={"prefix": "private-param"},
-                           selection=name, scope=scope)
+            graph.add_node(
+                name,
+                "label",
+                {"s": "secret"},
+                params={"prefix": "private-param"},
+                selection=name,
+                scope=scope,
+            )
         engine = graph.build()
         a, b, c = (engine.evaluate(name) for name in "abc")
         self.assertEqual(a.value, "private-paramprivate-input")
@@ -149,8 +174,13 @@ class Registration(TestCase):
         self.assertEqual(b.explanation["executed_count"], 0)
         self.assertEqual(engine.provenance("a")["artifact_id"], a.artifact_id)
         self.assertEqual(engine.provenance("a")["target"]["workspace"], "demo")
-        for view in [engine.inspect_graph(), engine.inspect_catalog(), engine.plan("a"),
-                     engine.provenance("a"), a.explanation]:
+        for view in [
+            engine.inspect_graph(),
+            engine.inspect_catalog(),
+            engine.plan("a"),
+            engine.provenance("a"),
+            a.explanation,
+        ]:
             self.assertNotIn("private-", json.dumps(view))
 
     def test_demand_force_and_invalidate(self):
@@ -194,7 +224,7 @@ class FailuresAndOwnership(TestCase):
             return 2
 
         graph.register("source", flaky, version=V1, inputs={}, output=int)
-        graph.register("plus", lambda x: x+1, version=V1, inputs={"x": int}, output=int)
+        graph.register("plus", lambda x: x + 1, version=V1, inputs={"x": int}, output=int)
         graph.add_node("C", "source", {})
         graph.add_node("D", "plus", {"x": "C"})
         engine = graph.build()

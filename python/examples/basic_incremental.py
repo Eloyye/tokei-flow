@@ -1,5 +1,7 @@
 """Run with an installed tokeiflow wheel. No host application or media required."""
 
+import argparse
+
 from tokeiflow import GraphBuilder
 
 
@@ -28,7 +30,12 @@ def make_engine():
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--export", action="store_true", help="write graph JSON to stdout and exit")
     engine = make_engine()
+    if parser.parse_args().export:
+        print(engine.export_graph())
+        raise SystemExit(0)
     for a in (5, 7, 5):
         engine.set_input("A", a)
         result = engine.evaluate("E")

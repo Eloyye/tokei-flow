@@ -17,3 +17,7 @@ The adapter, Python API and example are implemented. `maturin build --locked -i 
 ### Conformance checkpoint
 
 First binding commit adca3f9. The shared v1 fixture passed in Rust and Python, including exact artifacts, keys, reasons, pruning and blocked inputs. All 16 Python tests passed via `python -I -m unittest discover -s python/tests -v`. Rust `cargo test --locked --all-features --test conformance` and workspace all-feature Clippy passed. Remaining work starts with versioned offline graph inspection, CI and a clean release-wheel test, documentation and full validation.
+
+### Tooling checkpoint
+
+The standalone Rust CLI and installed Python command share a bounded v1 graph inspector. The Linux x86-64 release wheel passed `python python/check_wheel.py` on CPython 3.12.14 with 18 tests and matching CLI output. Rust core tests with no default features, three inspector tests and strict Python facade type checking passed. The CI matrix requests Python 3.10 and 3.15 on Ubuntu and macOS. Mac hardware has not been verified here. Next run the final wheel and workspace checks, review boundary cases and update README, roadmap and this handoff.
