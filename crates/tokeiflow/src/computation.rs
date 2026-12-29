@@ -347,7 +347,10 @@ impl ComputationDefinition {
         kind: impl Into<ComputationKind>,
         version: SemanticVersion,
     ) -> ComputationBuilder {
-        Self::builder_with_schema(kind, version, Out::schema())
+        ComputationBuilder {
+            typed_output: true,
+            ..Self::builder_with_schema(kind, version, Out::schema())
+        }
     }
 
     /// Start building a new [`ComputationDefinition`] with an explicit [`ValueSchema`].
@@ -357,6 +360,7 @@ impl ComputationDefinition {
         output_schema: ValueSchema,
     ) -> ComputationBuilder {
         ComputationBuilder {
+            typed_output: false,
             kind: kind.into(),
             version,
             ports: Vec::new(),
@@ -407,6 +411,7 @@ impl ComputationDefinition {
 /// Fluent builder for creating a validated [`ComputationDefinition`].
 #[derive(Debug)]
 pub struct ComputationBuilder {
+    typed_output: bool,
     kind: ComputationKind,
     version: SemanticVersion,
     ports: Vec<PortSpec>,
@@ -459,6 +464,13 @@ impl ComputationBuilder {
         Out: FlowValue,
         F: Fn(&Invocation<'_>) -> Result<Out, ComputationError> + Send + Sync + 'static,
     {
+        if self.typed_output && Out::schema() != self.output_schema {
+            return Err(GraphError::IncompatibleOutputSchema {
+                computation: self.kind,
+                expected: Box::new(self.output_schema),
+                actual: Box::new(Out::schema()),
+            });
+        }
         let output_schema = self.output_schema.clone();
         self.build_raw(move |inv| {
             let value = func(inv)?;

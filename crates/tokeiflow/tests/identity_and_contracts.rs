@@ -461,6 +461,7 @@ fn external_evidence_conflict_recovery_and_catalog_clear() -> TestResult {
     let recomputed = engine.evaluate_as::<i64>("out")?;
     assert_eq!(recomputed.value, 21);
     assert_eq!(runs.load(Ordering::SeqCst), 3); // Executed rather than falsely hitting!
+    assert_eq!(engine.evaluate("out")?.explanation.executed_count, 0);
 
     Ok(())
 }

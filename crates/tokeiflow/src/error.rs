@@ -104,6 +104,28 @@ pub enum GraphError {
         port: PortName,
     },
 
+    /// A node configured the same input port more than once.
+    #[error("node '{node}' has duplicate bindings for port '{port}'")]
+    DuplicateBinding {
+        /// Consumer node containing the duplicate binding.
+        node: NodeId,
+        /// Repeated port name.
+        port: PortName,
+    },
+
+    /// A typed computation closure returns a different schema from its declaration.
+    #[error(
+        "computation '{computation}' declares output schema '{expected}', but returns '{actual}'"
+    )]
+    IncompatibleOutputSchema {
+        /// Computation definition kind.
+        computation: ComputationKind,
+        /// Declared output schema.
+        expected: Box<ValueSchema>,
+        /// Schema returned by the closure.
+        actual: Box<ValueSchema>,
+    },
+
     /// A computation node referenced a [`ComputationKind`] that was not registered.
     #[error("node '{node}' references unregistered computation kind '{kind}'")]
     UnknownComputationKind {
@@ -319,6 +341,10 @@ pub enum EvalError {
         /// Structured reasons explaining why evaluation was blocked.
         reasons: Vec<BlockReason>,
     },
+
+    /// No unique execution attempt identifier remains in the supplied catalog.
+    #[error("execution attempt identifiers exhausted")]
+    AttemptIdExhausted,
 
     /// A registered computation failed during execution.
     #[error("computation '{node}' failed on attempt {attempt_id}: {failure}")]
