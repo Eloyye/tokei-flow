@@ -640,3 +640,216 @@ fn builtin_values_identifiers_and_canonicalizer_errors() -> TestResult {
 
     Ok(())
 }
+
+fn build_segmented_graph(
+    up_calls: &Arc<AtomicUsize>,
+    seg_calls: &Arc<AtomicUsize>,
+    segments: &[(&str, i64)],
+) -> Result<tokeiflow::DependencyGraph, Box<dyn std::error::Error>> {
+    let mut b = GraphBuilder::new();
+    let uc = Arc::clone(up_calls);
+    b.register_computation(
+        ComputationDefinition::builder::<i64>("shared_upstream", SemanticVersion::new(1, 0, 0))
+            .input::<i64>("src")
+            .build(move |inv| {
+                uc.fetch_add(1, Ordering::SeqCst);
+                Ok(*inv.get::<i64>("src")? * 10)
+            })?,
+    );
+    let sc = Arc::clone(seg_calls);
+    b.register_computation(
+        ComputationDefinition::builder::<i64>("segment_metric", SemanticVersion::new(1, 0, 0))
+            .input::<i64>("up")
+            .input::<i64>("local")
+            .build(move |inv| {
+                sc.fetch_add(1, Ordering::SeqCst);
+                Ok(*inv.get::<i64>("up")? + *inv.get::<i64>("local")?)
+            })?,
+    );
+
+    let src = b.add_input_with_value("src", 5_i64)?;
+    b.add_node(
+        NodeBuilder::new("upstream", "shared_upstream")
+            .scope(Scope::Global)
+            .bind_ref("src", &src),
+    );
+
+    for (seg_name, local_val) in segments {
+        let local_id = format!("{seg_name}_in");
+        let local_ref = b.add_input_with_value(local_id, *local_val)?;
+        b.add_node(
+            NodeBuilder::new(*seg_name, "segment_metric")
+                .selection(*seg_name)
+                .scope(Scope::keyed("segment", *seg_name)?)
+                .bind("up", "upstream")
+                .bind_ref("local", &local_ref),
+        );
+    }
+
+    Ok(b.build()?)
+}
+
+/// `Engine::with_catalog` + `into_catalog` / `catalog()` preserves compatible historical
+/// entries across graph topology rebuilds (e.g., segment splits) and keeps `AttemptId`s
+/// strictly monotonic without colliding with carried-over entries.
+#[test]
+fn engine_with_catalog_preserves_compatible_entries_across_topology_rebuild() -> TestResult {
+    let up_calls = Arc::new(AtomicUsize::new(0));
+    let seg_calls = Arc::new(AtomicUsize::new(0));
+
+    // Initial 2-segment graph.
+    let g1 = build_segmented_graph(&up_calls, &seg_calls, &[("seg0", 1), ("seg1", 2)])?;
+    let mut e1 = Engine::new(g1);
+    assert_eq!(e1.evaluate_as::<i64>("seg0")?.value, 51);
+    assert_eq!(e1.evaluate_as::<i64>("seg1")?.value, 52);
+    assert_eq!(up_calls.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(seg_calls.swap(0, Ordering::SeqCst), 2);
+    assert_eq!(e1.catalog().len(), 3);
+    let max_attempt_v1 = e1
+        .inspect_catalog()
+        .validated
+        .iter()
+        .map(|entry| entry.attempt_id.0)
+        .max()
+        .unwrap_or(0);
+    assert_eq!(max_attempt_v1, 3);
+
+    // Rebuild topology: seg0 unchanged, seg1 split into seg1a and seg1b.
+    let catalog = e1.into_catalog();
+    let g2 = build_segmented_graph(
+        &up_calls,
+        &seg_calls,
+        &[("seg0", 1), ("seg1a", 20), ("seg1b", 21)],
+    )?;
+    let mut e2 = Engine::with_catalog(g2, catalog);
+
+    // Side-effect-free plan on unchanged seg0 sees complete reuse.
+    let plan_seg0 = e2.plan("seg0")?;
+    assert_eq!(plan_seg0.outcome, tokeiflow::PlanOutcome::ReadyToReuse);
+    assert_eq!(up_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(seg_calls.load(Ordering::SeqCst), 0);
+
+    // Evaluating unchanged seg0 executes zero computations and reuses from HistoricalCatalog.
+    let r_seg0 = e2.evaluate_as::<i64>("seg0")?;
+    assert_eq!(r_seg0.value, 51);
+    assert_eq!(r_seg0.explanation.executed_count, 0);
+    assert_eq!(up_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(seg_calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        &r_seg0.explanation.nodes[&tokeiflow::NodeId::new("seg0")?].status,
+        NodeEvaluationStatus::Reused {
+            source: tokeiflow::ReuseSource::HistoricalCatalog,
+            ..
+        }
+    ));
+
+    // Evaluating newly split seg1a and seg1b reuses shared upstream and runs only the new segments.
+    let first_split = e2.evaluate_as::<i64>("seg1a")?;
+    let second_split = e2.evaluate_as::<i64>("seg1b")?;
+    assert_eq!(first_split.value, 70);
+    assert_eq!(second_split.value, 71);
+    assert_eq!(up_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(seg_calls.swap(0, Ordering::SeqCst), 2);
+
+    // AttemptIds continue strictly monotonically above carried-over catalog entries.
+    let first_attempt =
+        match &first_split.explanation.nodes[&tokeiflow::NodeId::new("seg1a")?].status {
+            NodeEvaluationStatus::Executed { attempt_id, .. } => attempt_id.0,
+            other => return Err(format!("expected seg1a Executed, got {other:?}").into()),
+        };
+    let second_attempt =
+        match &second_split.explanation.nodes[&tokeiflow::NodeId::new("seg1b")?].status {
+            NodeEvaluationStatus::Executed { attempt_id, .. } => attempt_id.0,
+            other => return Err(format!("expected seg1b Executed, got {other:?}").into()),
+        };
+    assert!(first_attempt > max_attempt_v1);
+    assert!(second_attempt > first_attempt);
+
+    // Read-only `catalog().clone()` seeds an independent engine without mutating `e2`.
+    let cloned_catalog = e2.catalog().clone();
+    let g3 = build_segmented_graph(&up_calls, &seg_calls, &[("seg1a", 20)])?;
+    let mut e3 = Engine::with_catalog(g3, cloned_catalog);
+    let r3 = e3.evaluate_as::<i64>("seg1a")?;
+    assert_eq!(r3.value, 70);
+    assert_eq!(r3.explanation.executed_count, 0);
+    assert_eq!(up_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(seg_calls.load(Ordering::SeqCst), 0);
+
+    Ok(())
+}
+
+/// Carried-over catalogs reject version-incompatible entries on rebuilt graphs and
+/// preserve quarantined conflicts instead of silently clearing them.
+#[test]
+fn engine_with_catalog_rejects_incompatible_versions_and_preserves_conflicts() -> TestResult {
+    let calls = Arc::new(AtomicUsize::new(0));
+
+    let make_graph = |ver: SemanticVersion,
+                      factor: i64|
+     -> Result<tokeiflow::DependencyGraph, Box<dyn std::error::Error>> {
+        let mut b = GraphBuilder::new();
+        let c = Arc::clone(&calls);
+        b.register_computation(
+            ComputationDefinition::builder::<i64>("stage", ver)
+                .input::<i64>("x")
+                .build(move |inv| {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(*inv.get::<i64>("x")? * factor)
+                })?,
+        );
+        let x = b.add_input_with_value("x", 4_i64)?;
+        b.add_node(NodeBuilder::new("out", "stage").bind_ref("x", &x));
+        Ok(b.build()?)
+    };
+
+    // Populate v1 and quarantine its key with conflicting restored evidence.
+    let mut e1 = Engine::new(make_graph(SemanticVersion::new(1, 0, 0), 2)?);
+    let first = e1.evaluate_as::<i64>("out")?;
+    assert_eq!(first.value, 8);
+    assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
+    let prov = e1.inspect_provenance("out").ok_or("missing provenance")?;
+    let conflicting_val = ValueEnvelope::new(999_i64)?;
+    assert!(
+        e1.record_external_evidence(
+            "out",
+            prov.computation_key,
+            conflicting_val,
+            prov.dependencies.clone(),
+        )
+        .is_err()
+    );
+
+    // 1) Same version on a rebuilt graph must STILL see the quarantined conflict.
+    let carried_for_v1 = e1.catalog().clone();
+    let mut e_v1_rebuilt = Engine::with_catalog(
+        make_graph(SemanticVersion::new(1, 0, 0), 2)?,
+        carried_for_v1,
+    );
+    assert_eq!(
+        e_v1_rebuilt.plan("out")?.outcome,
+        tokeiflow::PlanOutcome::Blocked
+    );
+    assert!(matches!(
+        e_v1_rebuilt.evaluate_as::<i64>("out"),
+        Err(EvalError::Blocked { .. })
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    // 2) Upgraded version (2.0.0) on a rebuilt graph computes cleanly without hitting v1's entry.
+    let carried_for_v2 = e1.into_catalog();
+    let mut e_v2 = Engine::with_catalog(
+        make_graph(SemanticVersion::new(2, 0, 0), 3)?,
+        carried_for_v2,
+    );
+    assert_eq!(
+        e_v2.plan("out")?.outcome,
+        tokeiflow::PlanOutcome::NeedsExecution
+    );
+    let r_v2 = e_v2.evaluate_as::<i64>("out")?;
+    assert_eq!(r_v2.value, 12);
+    assert_eq!(r_v2.explanation.executed_count, 1);
+    assert_eq!(calls.swap(0, Ordering::SeqCst), 1);
+
+    Ok(())
+}

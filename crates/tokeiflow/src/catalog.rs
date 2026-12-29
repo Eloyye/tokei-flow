@@ -195,6 +195,18 @@ impl Catalog {
         self.artifacts.get(id)
     }
 
+    /// Highest [`AttemptId`] recorded among validated entries, or `0` if empty.
+    pub(crate) fn max_attempt_id(&self) -> u64 {
+        self.entries
+            .values()
+            .filter_map(|slot| match slot {
+                CatalogSlot::Validated(entry) => Some(entry.attempt_id.0),
+                CatalogSlot::Conflicted(_) => None,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Record a validated [`CatalogEntry`].
     ///
     /// If an entry already exists for the same [`ComputationKey`] with a DIFFERENT

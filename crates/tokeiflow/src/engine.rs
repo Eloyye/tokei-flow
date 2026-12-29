@@ -115,26 +115,54 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Construct a new [`Engine`] from a validated [`DependencyGraph`].
+    /// Construct a new [`Engine`] from a validated [`DependencyGraph`] with an empty [`Catalog`].
     pub fn new(graph: DependencyGraph) -> Self {
+        Self::with_catalog(graph, Catalog::new())
+    }
+
+    /// Construct an [`Engine`] from a validated [`DependencyGraph`] and an existing [`Catalog`].
+    ///
+    /// Preserves validated historical entries and quarantined conflicts across graph rebuilds
+    /// (for example, when play segments are added, split, or merged into a new validated graph).
+    /// Every carried-over catalog entry is still verified against the new graph's computation
+    /// key, workspace, kind, semantic version, output schema, equivalence contract, and
+    /// dependency provenance before reuse; quarantined conflicts remain blocked. New execution
+    /// attempts continue monotonically above any [`AttemptId`] already present in `catalog`.
+    pub fn with_catalog(graph: DependencyGraph, catalog: Catalog) -> Self {
         let mut initial_values = BTreeMap::new();
         for input in graph.input_nodes() {
             initial_values.insert(input.id.clone(), input.initial_state.clone());
         }
+        let next_attempt = catalog.max_attempt_id();
         Self {
             graph,
             snapshot: InputSnapshot::new(initial_values),
-            catalog: Catalog::new(),
+            catalog,
             current_bindings: BTreeMap::new(),
             last_evaluated_inputs: BTreeMap::new(),
             next_generation: Generation(0),
-            next_attempt: 0,
+            next_attempt,
         }
     }
 
     /// Borrow the immutable [`DependencyGraph`].
     pub fn graph(&self) -> &DependencyGraph {
         &self.graph
+    }
+
+    /// Borrow the underlying in-memory [`Catalog`] (read-only).
+    ///
+    /// Clone this catalog if you wish to seed another [`Engine`] via [`Engine::with_catalog`]
+    /// while retaining the current engine, or call [`Engine::into_catalog`] for a zero-copy
+    /// transfer.
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    /// Consume this [`Engine`] and return its in-memory [`Catalog`] for transfer into a new
+    /// engine via [`Engine::with_catalog`].
+    pub fn into_catalog(self) -> Catalog {
+        self.catalog
     }
 
     /// Borrow the current authoritative [`InputSnapshot`].
@@ -677,7 +705,7 @@ impl Engine {
                         let Some(CatalogSlot::Validated(entry)) = slot else {
                             unreachable!("ReuseCheckOutcome::Reuse requires validated slot");
                         };
-                        let source = determine_reuse_source(prior, entry, &comp.id);
+                        let source = determine_reuse_source(prior, entry, comp);
                         let res_node = ResolvedNode::Available {
                             value: entry.value.clone(),
                             equivalence_digest: entry.equivalence_digest,
@@ -795,7 +823,7 @@ impl Engine {
         inspection: PortInspection,
         force_this: bool,
     ) -> (NodeEvaluationStatus, ResolvedNode) {
-        let source = determine_reuse_source(prior, &entry, &comp.id);
+        let source = determine_reuse_source(prior, &entry, comp);
         let reconsideration = classify_reconsideration(
             prior.is_none(),
             force_this,
@@ -1518,7 +1546,7 @@ fn build_reuse_check_input(
 fn determine_reuse_source(
     prior: Option<&NodeBinding>,
     entry: &CatalogEntry,
-    node_id: &NodeId,
+    comp: &ComputationNode,
 ) -> ReuseSource {
     if let Some(prev) = prior
         && prev.computation_key == entry.computation_key
@@ -1526,7 +1554,10 @@ fn determine_reuse_source(
     {
         return ReuseSource::CurrentBinding;
     }
-    if &entry.origin_target.node == node_id {
+    if entry.origin_target.workspace == comp.workspace
+        && entry.origin_target.node == comp.id
+        && entry.origin_target.selection == comp.selection
+    {
         ReuseSource::HistoricalCatalog
     } else {
         ReuseSource::SharedFromTarget(entry.origin_target.clone())
