@@ -5,7 +5,7 @@
 //! across compatible targets) while quarantining disputed keys when two distinct
 //! outputs are observed for the same deterministic [`ComputationKey`] (M0-Q2).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::decision::{ConflictCheckResult, check_evidence_conflict};
 use crate::id::{
@@ -82,14 +82,23 @@ impl DependencyEvidence {
                 Self::Available {
                     equivalence_digest: a_eq,
                     equivalence_contract: a_ct,
+                    artifact_id: a_artifact,
+                    content_digest: a_content,
                     ..
                 },
                 Self::Available {
                     equivalence_digest: b_eq,
                     equivalence_contract: b_ct,
+                    artifact_id: b_artifact,
+                    content_digest: b_content,
                     ..
                 },
-            ) => a_eq == b_eq && a_ct == b_ct,
+            ) => {
+                // Only a versioned canonicalizer may equate different exact representations.
+                a_eq == b_eq
+                    && a_ct == b_ct
+                    && (!a_ct.is_exact || (a_artifact == b_artifact && a_content == b_content))
+            }
             _ => false,
         }
     }
@@ -161,7 +170,9 @@ pub enum CatalogInsertOutcome {
 pub struct Catalog {
     version: u64,
     entries: BTreeMap<ComputationKey, CatalogSlot>,
-    artifacts: BTreeMap<ArtifactId, ValueEnvelope>,
+    // Only validated slots own artifacts. Several distinct keys can share one output.
+    artifacts: BTreeMap<ArtifactId, BTreeSet<ComputationKey>>,
+    last_attempt: u64,
 }
 
 impl Catalog {
@@ -192,19 +203,46 @@ impl Catalog {
 
     /// Look up a validated payload by its exact [`ArtifactId`].
     pub fn get_artifact(&self, id: &ArtifactId) -> Option<&ValueEnvelope> {
-        self.artifacts.get(id)
+        let key = self.artifacts.get(id)?.first()?;
+        match self.entries.get(key)? {
+            CatalogSlot::Validated(entry) => Some(&entry.value),
+            CatalogSlot::Conflicted(_) => None,
+        }
     }
 
-    /// Highest [`AttemptId`] recorded among validated entries, or `0` if empty.
-    pub(crate) fn max_attempt_id(&self) -> u64 {
-        self.entries
-            .values()
-            .filter_map(|slot| match slot {
-                CatalogSlot::Validated(entry) => Some(entry.attempt_id.0),
-                CatalogSlot::Conflicted(_) => None,
-            })
-            .max()
-            .unwrap_or(0)
+    fn unlink_artifact(&mut self, id: ArtifactId, key: &ComputationKey) {
+        if let Some(keys) = self.artifacts.get_mut(&id) {
+            keys.remove(key);
+            if keys.is_empty() {
+                self.artifacts.remove(&id);
+            }
+        }
+    }
+
+    // Attempts survive removal of evidence, including failures and forced executions
+    // that did not insert a new slot. Allocating an ID does not change plan evidence.
+    pub(crate) fn allocate_attempt(&mut self) -> Option<AttemptId> {
+        self.last_attempt = self.last_attempt.checked_add(1)?;
+        Some(AttemptId(self.last_attempt))
+    }
+
+    /// Repair incompatible metadata only when local execution confirms the exact payload.
+    /// A different payload still goes through normal conflict quarantine.
+    pub(crate) fn record_recomputed(
+        &mut self,
+        entry: CatalogEntry,
+        repair: bool,
+    ) -> Result<(), CatalogConflict> {
+        if repair
+            && let Some(CatalogSlot::Validated(previous)) =
+                self.entries.get_mut(&entry.computation_key)
+            && previous.value.content_digest() == entry.value.content_digest()
+        {
+            **previous = entry;
+            self.version = self.version.saturating_add(1);
+            return Ok(());
+        }
+        self.record(entry).map(|_| ())
     }
 
     /// Record a validated [`CatalogEntry`].
@@ -215,10 +253,13 @@ impl Catalog {
     /// [`CatalogConflict`] is returned.
     pub fn record(&mut self, entry: CatalogEntry) -> Result<CatalogInsertOutcome, CatalogConflict> {
         let key = entry.computation_key;
+        self.last_attempt = self.last_attempt.max(entry.attempt_id.0);
         match self.entries.get(&key) {
             None => {
                 self.artifacts
-                    .insert(entry.value.artifact_id(), entry.value.clone());
+                    .entry(entry.value.artifact_id())
+                    .or_default()
+                    .insert(key);
                 self.entries
                     .insert(key, CatalogSlot::Validated(Box::new(entry)));
                 self.version = self.version.saturating_add(1);
@@ -236,6 +277,7 @@ impl Catalog {
                             observed_artifact: entry.value.artifact_id(),
                             observed_origin: entry.origin,
                         };
+                        self.unlink_artifact(conflict.existing_artifact, &key);
                         self.entries
                             .insert(key, CatalogSlot::Conflicted(conflict.clone()));
                         self.version = self.version.saturating_add(1);
@@ -250,7 +292,10 @@ impl Catalog {
 
     /// Remove a single key (validated or conflicted) from the catalog.
     pub fn invalidate_key(&mut self, key: &ComputationKey) -> bool {
-        if self.entries.remove(key).is_some() {
+        if let Some(slot) = self.entries.remove(key) {
+            if let CatalogSlot::Validated(entry) = slot {
+                self.unlink_artifact(entry.value.artifact_id(), key);
+            }
             self.version = self.version.saturating_add(1);
             true
         } else {
@@ -260,12 +305,20 @@ impl Catalog {
 
     /// Remove all validated entries originally produced by `node`.
     pub fn invalidate_node(&mut self, node: &NodeId) -> usize {
-        let before = self.entries.len();
-        self.entries.retain(|_, slot| match slot {
-            CatalogSlot::Validated(entry) => &entry.origin_target.node != node,
-            CatalogSlot::Conflicted(_) => true,
+        let mut discarded = Vec::new();
+        self.entries.retain(|key, slot| {
+            if let CatalogSlot::Validated(entry) = slot
+                && &entry.origin_target.node == node
+            {
+                discarded.push((entry.value.artifact_id(), *key));
+                return false;
+            }
+            true
         });
-        let removed = before - self.entries.len();
+        let removed = discarded.len();
+        for (id, key) in discarded {
+            self.unlink_artifact(id, &key);
+        }
         if removed > 0 {
             self.version = self.version.saturating_add(1);
         }

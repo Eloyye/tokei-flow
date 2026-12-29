@@ -2,7 +2,7 @@
 
 [Documentation index](../../README.md) · [RFC 0001](../rfcs/0001-tokeiflow.md) · [ADR 0001](../decisions/0001-m0-engine.md) · [M1 findings](M1-findings.md)
 
-**Status:** Implemented on branch `m1/core-engine`, awaiting product owner review before M2.
+**Status:** Implemented in the standalone Rust workspace. Product owner review is pending before M2.
 
 ## 1. Workspace and module structure
 
@@ -32,6 +32,9 @@ crates/tokeiflow/
 └── tests/
     ├── common/reference_oracle.rs  # Independent clean-run reference evaluator
     ├── acceptance_scenarios.rs     # Scenarios A–G + M0 13-step trace replay
+    ├── catalog_lifecycle.rs        # Invalidation, quarantine, provenance and attempt IDs
+    ├── graph_validation.rs         # Declaration errors and deep cycle diagnostics
+    ├── plan_identity.rs            # Deferred work, blocked requests and undo
     ├── identity_and_contracts.rs   # A05 key sensitivity, canonical encoding, policies, serde export
     └── proptest_differential.rs    # Randomized DAG + edit/undo differential verification
 ```
@@ -80,7 +83,7 @@ TokeiFlow M1 adopts a **two-layer hybrid design**:
 | `ArtifactId` | `tokeiflow.v1.artifact.id` | Exact output payload + schema identity | Downstream keys use effective digest |
 | `EquivalenceDigest` | `tokeiflow.v1.equivalence.{exact,canonical}` | Contract-scoped comparison class | **Yes** (upstream inputs) |
 | `ComputationKey` | `tokeiflow.v1.computation.key` | Semantic computation identity | — |
-| `PlanId` | `tokeiflow.v1.plan.id` | Deterministic identity of a reviewed plan | — |
+| `PlanId` | `tokeiflow.v2.plan.id` | Deterministic identity of a reviewed plan and its snapshot | — |
 
 ### Canonical encoding rules
 
@@ -103,6 +106,10 @@ TokeiFlow M1 adopts a **two-layer hybrid design**:
 - A stage may explicitly declare `EquivalenceContract::Canonicalized(Arc<dyn Canonicalizer>)` (or `TypedCanonicalizer`) with a stable `contract_id` and `SemanticVersion`. Both the exact `ArtifactId` (exact payload) and the contract-scoped `EquivalenceDigest` are preserved in provenance and explanations. Bumping `contract_version` invalidates downstream cache hits.
 - **Matching `ComputationKey` never implies identical outputs:** if `Catalog::record` observes two differing exact `ContentDigest`s for the same `ComputationKey` (for instance, a fresh `f64` output followed by a float32-restored payload injected via `Engine::record_external_evidence`), the catalog refuses to overwrite the existing entry, quarantines the key as `CatalogSlot::Conflicted`, returns `EvalError::ConflictingEvidence`, and blocks subsequent reuse until explicitly cleared via `Engine::invalidate_key`.
 
+Exact dependencies must agree on artifact, content, effective digest and contract. Only a declared canonicalizer can equate different representations. If a restored entry has incompatible provenance, a local execution that reproduces its exact payload repairs the dependencies. Different outputs still trigger quarantine.
+
+The artifact index tracks validated keys. Removing or quarantining the last key for an artifact withdraws that payload from `Catalog::get_artifact`. Other keys with the same exact output remain usable. A catalog retains its highest allocated attempt ID through invalidation, clearing and graph transfer. Independent catalog clones allocate IDs independently.
+
 ### Fields participating in `ComputationKey`
 
 1. `KEY_ENCODING_VERSION`
@@ -119,7 +126,7 @@ Because `NodeId` is excluded for `Scope::Agnostic` nodes, compatible targets sha
 ## 4. Dependency graph, traversal, and four-state inputs
 
 - `DependencyGraph` stores nodes and port-labeled edges inside `petgraph::graph::DiGraph<NodeId, PortName>`.
-- `GraphBuilder::build` validates uniqueness, schemas, required/optional port contracts, workspace boundaries, and acyclicity. If a cycle exists, deterministic DFS extracts a concrete simple cycle path (`A -> B -> C -> A`).
+- `GraphBuilder::build` validates uniqueness, schemas, required/optional port contracts, workspace boundaries, and acyclicity. Duplicate port bindings are rejected, including repeated calls across `bind`, `bind_ref` and `bind_absent`. Omitting the workspace inherits the graph workspace. An explicit `"default"` is a real workspace. If a cycle exists, iterative deterministic DFS extracts a concrete simple cycle path (`A -> B -> C -> A`).
 - A deterministic Kahn topological sort (min-heap ordered by `NodeId`) assigns every node a `topo_rank` at build time.
 - Requesting a target extracts only its upstream closure via reverse BFS (`Direction::Incoming`) and sorts those reachable nodes by `topo_rank`. Single-target lookup on a 300-segment (1,809-node) graph therefore touches only the ~10 reachable nodes (`O(V_reach log V_reach + E_reach)`).
 - Authoritative inputs and upstream outcomes follow the four-state `InputState` contract:
@@ -138,6 +145,12 @@ Because `NodeId` is excluded for `Scope::Agnostic` nodes, compatible targets sha
   - **Historical reuse:** Undo/redo advances `Revision` and `Generation` without modifying semantic keys, so `Catalog` lookups immediately recover previously validated results (`ReuseSource::HistoricalCatalog`) with zero algorithm executions.
   - **Catalog carryover across graph rebuilds (`Engine::with_catalog`, `Engine::catalog`, `Engine::into_catalog`):** Because validated `DependencyGraph` topology is immutable after `GraphBuilder::build`, callers that add, split, or merge segments can build a new validated graph and carry the existing `Catalog` over via `Engine::with_catalog(new_graph, old_engine.into_catalog())` (or clone `old_engine.catalog()`). Every carried-over entry is still verified against all 7 compatibility checks (key, workspace, kind, version, output schema, equivalence contract, and dependency provenance), quarantined conflicts remain blocked, and new `AttemptId`s continue monotonically above carried-over attempts.
 - **Structured explanations:** `Plan` and `EvaluationExplanation` expose typed reasons (`ReuseSource`, `MissReason`, `ReconsiderationReason`, `BlockReason`, `InputChange`, `PrunedEdge`, `TargetProvenance`) with optional `serde` serialization.
+
+### Plan and inspection validity
+
+The v2 plan ID binds the snapshot revision, reachable input states and schemas, catalog version, requested target, force options, selections, cache policies, port wiring and decisions. Pending requests include the desired version. For deferred or blocked work the declaration, including parameters and port contracts, substitutes for the unavailable computation key. History used only to explain a decision stays outside this ID. Recreate older plans before comparing IDs. The computation key and artifact formats remain at v1, so undo can recover an existing result under a new plan ID.
+
+`Engine::inspect_provenance` checks the requested node and its upstream bindings against the current snapshot on demand. It returns `None` for stale, missing or quarantined bindings. An unrelated edit leaves valid branches inspectable. The engine can retain prior bindings internally for change pruning.
 
 ## 6. Explicit M1 exclusions
 

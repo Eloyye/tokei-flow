@@ -111,7 +111,6 @@ pub struct Engine {
     current_bindings: BTreeMap<NodeId, NodeBinding>,
     last_evaluated_inputs: BTreeMap<NodeId, (InputStateKind, Option<ArtifactId>)>,
     next_generation: Generation,
-    next_attempt: u64,
 }
 
 impl Engine {
@@ -133,7 +132,6 @@ impl Engine {
         for input in graph.input_nodes() {
             initial_values.insert(input.id.clone(), input.initial_state.clone());
         }
-        let next_attempt = catalog.max_attempt_id();
         Self {
             graph,
             snapshot: InputSnapshot::new(initial_values),
@@ -141,7 +139,6 @@ impl Engine {
             current_bindings: BTreeMap::new(),
             last_evaluated_inputs: BTreeMap::new(),
             next_generation: Generation(0),
-            next_attempt,
         }
     }
 
@@ -191,10 +188,18 @@ impl Engine {
     }
 
     /// Inspect the current validated provenance binding of a computation node, if any.
+    ///
+    /// Checks the reachable bindings on demand. A prior result may still be useful for
+    /// change pruning even when edits or disputed evidence make it ineligible here.
     pub fn inspect_provenance(&self, node: impl Into<NodeId>) -> Option<TargetProvenance> {
         let node_id = node.into();
         let graph_node = self.graph.node(&node_id)?;
         let binding = self.current_bindings.get(&node_id)?;
+        for id in self.graph.reachable_subgraph(&node_id)? {
+            if let GraphNode::Computation(comp) = self.graph.node(&id)? {
+                self.check_current_binding(comp)?;
+            }
+        }
         Some(TargetProvenance {
             target: graph_node.target_id(),
             computation_key: binding.computation_key,
@@ -203,6 +208,41 @@ impl Engine {
             equivalence_contract: binding.equivalence_contract.clone(),
             dependencies: binding.dependencies.clone(),
         })
+    }
+
+    // Check direct edges only. The caller visits every reachable computation once,
+    // including upstream nodes shared by multiple branches of a diamond.
+    fn check_current_binding(&self, comp: &ComputationNode) -> Option<()> {
+        let binding = self.current_bindings.get(&comp.id)?;
+        match self.catalog.get(&binding.computation_key) {
+            Some(CatalogSlot::Conflicted(_)) => return None,
+            Some(CatalogSlot::Validated(entry))
+                if entry.value.artifact_id() != binding.artifact_id =>
+            {
+                return None;
+            }
+            None if self.graph.definition(&comp.computation)?.cache_policy()
+                == CachePolicy::InMemory =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        for (port, source) in &comp.bindings {
+            let actual = match source {
+                PortBinding::IntentionallyAbsent => None,
+                PortBinding::Node(id) => match self.snapshot.get(id) {
+                    Some(InputState::Available(value)) => Some(value.artifact_id()),
+                    Some(InputState::IntentionallyAbsent) => None,
+                    Some(InputState::Unavailable(_) | InputState::Failed(_)) => return None,
+                    None => Some(self.current_bindings.get(id)?.artifact_id),
+                },
+            };
+            if binding.dependencies.get(port)?.artifact_id() != actual {
+                return None;
+            }
+        }
+        Some(())
     }
 
     /// Update an authoritative typed input to [`InputState::Available`] without
@@ -330,15 +370,7 @@ impl Engine {
                     node: comp.id.clone(),
                 })?;
 
-        if value.schema() != def.output_schema() {
-            return Err(EvalError::OutputSchemaMismatch {
-                node: node_id,
-                expected: Box::new(def.output_schema().clone()),
-                actual: Box::new(value.schema().clone()),
-            });
-        }
-
-        let equivalence_digest = def.equivalence().equivalence_digest(&value)?;
+        let equivalence_digest = validate_output(&node_id, def, &value)?;
         let artifact_id = value.artifact_id();
         let entry = CatalogEntry {
             computation_key,
@@ -396,6 +428,13 @@ impl Engine {
 
         let mut resolved: BTreeMap<NodeId, ResolvedNode> = BTreeMap::new();
         let mut node_plans: BTreeMap<NodeId, NodePlan> = BTreeMap::new();
+        let mut proposal = plan_encoder(
+            &requested_target,
+            options,
+            self.revision(),
+            self.catalog_version(),
+        );
+        proposal.write_seq_header(reachable_order.len());
 
         for node_id in &reachable_order {
             let graph_node = self
@@ -405,6 +444,8 @@ impl Engine {
                     node: node_id.clone(),
                 })?;
 
+            proposal.write_str(node_id.as_str());
+            proposal.write_str(graph_node.selection().as_str());
             match graph_node {
                 GraphNode::Input(inp) => {
                     let state = self
@@ -412,6 +453,9 @@ impl Engine {
                         .get(&inp.id)
                         .cloned()
                         .unwrap_or(InputState::Unavailable(UnavailabilityReason::NotProvided));
+                    proposal.write_tag(0x10);
+                    inp.schema.encode_into(&mut proposal);
+                    encode_plan_input(&mut proposal, &state);
                     let changed_since_last_eval =
                         self.input_changed_since_last_eval(&inp.id, &state);
                     let (artifact_id, res_node) =
@@ -439,6 +483,7 @@ impl Engine {
                     let force_this = should_force_node(options.force, &comp.id, &target_id_node);
                     let (plan_status, res_node) =
                         self.plan_computation_node(comp, def, &resolved, force_this);
+                    encode_plan_step(&mut proposal, comp, def, &plan_status);
                     node_plans.insert(
                         comp.id.clone(),
                         NodePlan {
@@ -453,13 +498,7 @@ impl Engine {
         }
 
         let outcome = classify_plan_outcome(&node_plans[&target_id_node].status);
-        let plan_id = compute_plan_id(
-            &requested_target,
-            options,
-            self.catalog.version(),
-            &reachable_order,
-            &node_plans,
-        );
+        let plan_id = PlanId::from_digest(proposal.finish());
 
         Ok(Plan {
             plan_id,
@@ -805,7 +844,7 @@ impl Engine {
                         miss_cause,
                         prior.as_ref(),
                         inspection,
-                        force_this,
+                        reuse_input,
                     ),
                 }
             }
@@ -878,8 +917,9 @@ impl Engine {
         miss_cause: ReuseMissCause,
         prior: Option<&NodeBinding>,
         inspection: PortInspection,
-        force_this: bool,
+        reuse_input: ReuseCheckInput,
     ) -> Result<(NodeEvaluationStatus, ResolvedNode), EvalError> {
+        let force_this = reuse_input.force_recompute;
         let miss_reason = map_miss_reason(miss_cause, prior.is_none());
         let reconsideration = classify_reconsideration(
             prior.is_none(),
@@ -889,8 +929,10 @@ impl Engine {
             !inspection.changed_inputs.is_empty(),
         );
 
-        self.next_attempt = self.next_attempt.saturating_add(1);
-        let attempt_id = AttemptId(self.next_attempt);
+        let attempt_id = self
+            .catalog
+            .allocate_attempt()
+            .ok_or(EvalError::AttemptIdExhausted)?;
 
         let invocation = Invocation::new(
             target_id,
@@ -899,6 +941,9 @@ impl Engine {
             &inspection.invocation_inputs,
         );
 
+        // A failed execution or output validation must not leave a current binding.
+        // The prior value is still available to this pass for change pruning.
+        self.current_bindings.remove(&comp.id);
         let output_env = match def.invoke(&invocation) {
             Ok(env) => env,
             Err(err) => {
@@ -915,15 +960,7 @@ impl Engine {
             }
         };
 
-        if output_env.schema() != def.output_schema() {
-            return Err(EvalError::OutputSchemaMismatch {
-                node: comp.id.clone(),
-                expected: Box::new(def.output_schema().clone()),
-                actual: Box::new(output_env.schema().clone()),
-            });
-        }
-
-        let equiv_digest = def.equivalence().equivalence_digest(&output_env)?;
+        let equiv_digest = validate_output(&comp.id, def, &output_env)?;
         let equiv_contract = def.equivalence().descriptor();
         let artifact_id = output_env.artifact_id();
         let output_equivalent_to_previous = prior.is_some_and(|prev| {
@@ -945,7 +982,8 @@ impl Engine {
                 origin: EvidenceOrigin::Computed,
             };
 
-            if let Err(conflict) = self.catalog.record(entry) {
+            let repair = needs_provenance_repair(reuse_input);
+            if let Err(conflict) = self.catalog.record_recomputed(entry, repair) {
                 return Ok((
                     NodeEvaluationStatus::Conflicted {
                         computation_key: conflict.computation_key,
@@ -990,6 +1028,35 @@ impl Engine {
             res_node,
         ))
     }
+}
+
+fn validate_output(
+    node: &NodeId,
+    def: &ComputationDefinition,
+    value: &ValueEnvelope,
+) -> Result<EquivalenceDigest, EvalError> {
+    if value.schema() != def.output_schema() {
+        return Err(EvalError::OutputSchemaMismatch {
+            node: node.clone(),
+            expected: Box::new(def.output_schema().clone()),
+            actual: Box::new(value.schema().clone()),
+        });
+    }
+
+    Ok(def.equivalence().equivalence_digest(value)?)
+}
+
+fn needs_provenance_repair(reuse_input: ReuseCheckInput) -> bool {
+    // A forced miss can mask incompatible provenance. Check compatibility
+    // independently of the caller's execution policy before repairing it.
+    matches!(
+        evaluate_cache_reuse(ReuseCheckInput {
+            force_recompute: false,
+            cache_enabled: true,
+            ..reuse_input
+        }),
+        ReuseCheckOutcome::Miss(ReuseMissCause::IncompatibleEvidence)
+    )
 }
 
 fn classify_plan_outcome(status: &NodePlanStatus) -> PlanOutcome {
@@ -1448,15 +1515,7 @@ pub(crate) fn compute_computation_key(
 ) -> ComputationKey {
     let mut enc = CanonicalEncoder::new(domains::COMPUTATION_KEY);
     enc.write_u32(KEY_ENCODING_VERSION);
-    enc.write_str(comp.workspace.as_str());
-    enc.write_str(def.kind().as_str());
-    enc.write_u32(def.version().major);
-    enc.write_u32(def.version().minor);
-    enc.write_u32(def.version().patch);
-    def.output_schema().encode_into(&mut enc);
-    def.equivalence().descriptor().encode_into(&mut enc);
-    comp.scope.encode_into(&mut enc);
-    comp.parameters.encode_into(&mut enc);
+    encode_computation_header(&mut enc, comp, def);
 
     // Ports are stored in BTreeMap<PortName, PortSpec>, so iteration order is deterministic.
     enc.write_map_header(def.ports().len());
@@ -1661,75 +1720,141 @@ fn computation_error_to_failure(err: &ComputationError) -> FailureInfo {
     }
 }
 
-fn compute_plan_id(
-    requested_target: &TargetId,
+fn encode_computation_header(
+    enc: &mut CanonicalEncoder,
+    comp: &ComputationNode,
+    def: &ComputationDefinition,
+) {
+    enc.write_str(comp.workspace.as_str());
+    enc.write_str(def.kind().as_str());
+    enc.write_u32(def.version().major);
+    enc.write_u32(def.version().minor);
+    enc.write_u32(def.version().patch);
+    def.output_schema().encode_into(enc);
+    def.equivalence().descriptor().encode_into(enc);
+    comp.scope.encode_into(enc);
+    comp.parameters.encode_into(enc);
+}
+
+fn plan_encoder(
+    target: &TargetId,
     options: EvalOptions,
+    revision: Revision,
     catalog_version: u64,
-    reachable_order: &[NodeId],
-    node_plans: &BTreeMap<NodeId, NodePlan>,
-) -> PlanId {
+) -> CanonicalEncoder {
     let mut enc = CanonicalEncoder::new(domains::PLAN_ID);
     enc.write_u32(KEY_ENCODING_VERSION);
-    enc.write_str(requested_target.workspace.as_str());
-    enc.write_str(requested_target.node.as_str());
-    enc.write_str(requested_target.selection.as_str());
+    enc.write_str(target.workspace.as_str());
+    enc.write_str(target.node.as_str());
+    enc.write_str(target.selection.as_str());
     enc.write_u8(match options.force {
         ForceMode::None => 0,
         ForceMode::TargetOnly => 1,
         ForceMode::ReachableSubgraph => 2,
     });
+    enc.write_u64(revision.get());
     enc.write_u64(catalog_version);
-    enc.write_seq_header(reachable_order.len());
-    for node_id in reachable_order {
-        enc.write_str(node_id.as_str());
-        match &node_plans[node_id].status {
-            NodePlanStatus::Input {
-                state, artifact_id, ..
-            } => {
-                enc.write_tag(0x10);
-                enc.write_u8(state_kind_byte(*state));
-                enc.write_option_tag(artifact_id.is_some());
-                if let Some(art) = artifact_id {
-                    enc.write_bytes(art.as_bytes());
-                }
+    enc
+}
+
+fn encode_plan_input(enc: &mut CanonicalEncoder, state: &InputState<ValueEnvelope>) {
+    match state {
+        InputState::Available(value) => {
+            enc.write_tag(1);
+            enc.write_bytes(value.artifact_id().as_bytes());
+        }
+        InputState::IntentionallyAbsent => enc.write_tag(2),
+        InputState::Unavailable(UnavailabilityReason::NotProvided) => enc.write_tag(3),
+        InputState::Unavailable(UnavailabilityReason::Pending { desired }) => {
+            enc.write_tag(4);
+            enc.write_option_tag(desired.is_some());
+            if let Some(id) = desired {
+                enc.write_str(id);
             }
-            NodePlanStatus::Reuse {
-                computation_key,
-                artifact_id,
-                ..
-            } => {
-                enc.write_tag(0x20);
-                enc.write_bytes(computation_key.as_bytes());
-                enc.write_bytes(artifact_id.as_bytes());
-            }
-            NodePlanStatus::Execute {
-                computation_key, ..
-            } => {
-                enc.write_tag(0x30);
-                enc.write_bytes(computation_key.as_bytes());
-            }
-            NodePlanStatus::Deferred { waiting_on, .. } => {
-                enc.write_tag(0x40);
-                enc.write_seq_header(waiting_on.len());
-                for w in waiting_on {
-                    enc.write_str(w.as_str());
-                }
-            }
-            NodePlanStatus::Blocked { reasons } => {
-                enc.write_tag(0x50);
-                enc.write_u64(u64::try_from(reasons.len()).unwrap_or(u64::MAX));
+        }
+        InputState::Unavailable(UnavailabilityReason::Custom { code, detail }) => {
+            enc.write_tag(5);
+            enc.write_str(code);
+            enc.write_str(detail);
+        }
+        InputState::Failed(failure) => {
+            enc.write_tag(6);
+            enc.write_str(&failure.code);
+            enc.write_str(&failure.message);
+        }
+    }
+}
+
+// Include the wiring even when two upstreams happen to carry equal values.
+// Prior execution history (e.g. changed_inputs) is explanatory, not proposed work.
+fn encode_plan_step(
+    enc: &mut CanonicalEncoder,
+    comp: &ComputationNode,
+    def: &ComputationDefinition,
+    status: &NodePlanStatus,
+) {
+    enc.write_tag(0x20);
+    enc.write_bool(def.cache_policy() == CachePolicy::InMemory);
+    enc.write_map_header(comp.bindings.len());
+    for (port, binding) in &comp.bindings {
+        enc.write_str(port.as_str());
+        match binding {
+            PortBinding::IntentionallyAbsent => enc.write_tag(0),
+            PortBinding::Node(id) => {
+                enc.write_tag(1);
+                enc.write_str(id.as_str());
             }
         }
     }
-    PlanId::from_digest(enc.finish())
-}
-
-const fn state_kind_byte(kind: InputStateKind) -> u8 {
-    match kind {
-        InputStateKind::Available => 1,
-        InputStateKind::IntentionallyAbsent => 2,
-        InputStateKind::Unavailable => 3,
-        InputStateKind::Failed => 4,
+    match status {
+        NodePlanStatus::Reuse {
+            computation_key,
+            artifact_id,
+            ..
+        } => {
+            enc.write_tag(1);
+            enc.write_bytes(computation_key.as_bytes());
+            enc.write_bytes(artifact_id.as_bytes());
+        }
+        NodePlanStatus::Execute {
+            computation_key, ..
+        } => {
+            enc.write_tag(2);
+            enc.write_bytes(computation_key.as_bytes());
+        }
+        NodePlanStatus::Deferred { .. } | NodePlanStatus::Blocked { .. } => {
+            // No key exists yet. Bind the declaration directly. Waiting ports and
+            // input failures follow from the encoded upstream states and edges.
+            enc.write_tag(3);
+            encode_computation_header(enc, comp, def);
+            enc.write_map_header(def.ports().len());
+            for (port, spec) in def.ports() {
+                enc.write_str(port.as_str());
+                spec.schema.encode_into(enc);
+                enc.write_bool(spec.kind == PortKind::Required);
+            }
+            if let NodePlanStatus::Blocked { reasons } = status {
+                enc.write_tag(4);
+                enc.write_seq_header(reasons.len());
+                for reason in reasons {
+                    if let BlockReason::ConflictingEvidence {
+                        computation_key,
+                        existing_artifact,
+                        observed_artifact,
+                    } = reason
+                    {
+                        enc.write_bytes(computation_key.as_bytes());
+                        enc.write_bytes(existing_artifact.as_bytes());
+                        enc.write_bytes(observed_artifact.as_bytes());
+                    } else {
+                        enc.write_unit();
+                    }
+                }
+            } else {
+                enc.write_tag(5);
+            }
+        }
+        NodePlanStatus::Input { .. } => unreachable!("computation planned as an input"),
     }
 }
 

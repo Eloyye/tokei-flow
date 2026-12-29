@@ -168,7 +168,8 @@ struct PendingInput {
 #[derive(Clone, Debug)]
 struct PendingComputationNode {
     id: NodeId,
-    workspace: WorkspaceId,
+    workspace: Option<WorkspaceId>,
+    duplicate_binding: Option<PortName>,
     selection: Selection,
     computation: ComputationKind,
     scope: Scope,
@@ -220,7 +221,8 @@ impl NodeBuilder {
         Self {
             pending: PendingComputationNode {
                 id: id.into(),
-                workspace: WorkspaceId::default(),
+                workspace: None,
+                duplicate_binding: None,
                 selection: Selection::default(),
                 computation: computation.into(),
                 scope: Scope::Agnostic,
@@ -230,9 +232,9 @@ impl NodeBuilder {
         }
     }
 
-    /// Set the owning workspace (defaults to [`WorkspaceId::default`]).
+    /// Set the owning workspace. Omit this call to inherit the graph's workspace.
     pub fn workspace(mut self, workspace: impl Into<WorkspaceId>) -> Self {
-        self.pending.workspace = workspace.into();
+        self.pending.workspace = Some(workspace.into());
         self
     }
 
@@ -264,28 +266,31 @@ impl NodeBuilder {
         self
     }
 
-    /// Bind `port` to an upstream node by [`NodeId`].
-    pub fn bind(mut self, port: impl Into<PortName>, upstream: impl Into<NodeId>) -> Self {
-        self.pending
+    fn add_binding(mut self, port: PortName, binding: PortBinding) -> Self {
+        if self
+            .pending
             .bindings
-            .insert(port.into(), PortBinding::Node(upstream.into()));
+            .insert(port.clone(), binding)
+            .is_some()
+        {
+            self.pending.duplicate_binding.get_or_insert(port);
+        }
         self
+    }
+
+    /// Bind `port` to an upstream node by [`NodeId`]. Duplicate bindings fail graph validation.
+    pub fn bind(self, port: impl Into<PortName>, upstream: impl Into<NodeId>) -> Self {
+        self.add_binding(port.into(), PortBinding::Node(upstream.into()))
     }
 
     /// Bind `port` to an upstream node via a compile-time [`TypedNodeRef`].
-    pub fn bind_ref<T>(mut self, port: impl Into<PortName>, upstream: &TypedNodeRef<T>) -> Self {
-        self.pending
-            .bindings
-            .insert(port.into(), PortBinding::Node(upstream.id().clone()));
-        self
+    pub fn bind_ref<T>(self, port: impl Into<PortName>, upstream: &TypedNodeRef<T>) -> Self {
+        self.bind(port, upstream.id().clone())
     }
 
     /// Explicitly mark an optional `port` as intentionally absent.
-    pub fn bind_absent(mut self, port: impl Into<PortName>) -> Self {
-        self.pending
-            .bindings
-            .insert(port.into(), PortBinding::IntentionallyAbsent);
-        self
+    pub fn bind_absent(self, port: impl Into<PortName>) -> Self {
+        self.add_binding(port.into(), PortBinding::IntentionallyAbsent)
     }
 }
 
@@ -397,12 +402,7 @@ impl GraphBuilder {
     }
 
     /// Add a parameterized computation node to the graph.
-    pub fn add_node(&mut self, mut builder: NodeBuilder) -> NodeId {
-        if builder.pending.workspace == WorkspaceId::default()
-            && self.default_workspace != WorkspaceId::default()
-        {
-            builder.pending.workspace = self.default_workspace.clone();
-        }
+    pub fn add_node(&mut self, builder: NodeBuilder) -> NodeId {
         let id = builder.pending.id.clone();
         self.computations.push(builder.pending);
         id
@@ -429,6 +429,7 @@ impl GraphBuilder {
         validate_inputs(self.inputs, &mut nodes, &mut node_schemas)?;
         validate_computations(
             self.computations,
+            &self.default_workspace,
             &self.definitions,
             &mut nodes,
             &mut node_schemas,
@@ -493,13 +494,25 @@ fn validate_inputs(
 
 fn validate_computations(
     computations: Vec<PendingComputationNode>,
+    default_workspace: &WorkspaceId,
     definitions: &BTreeMap<ComputationKind, ComputationDefinition>,
     nodes: &mut BTreeMap<NodeId, GraphNode>,
     node_schemas: &mut BTreeMap<NodeId, ValueSchema>,
 ) -> Result<(), GraphError> {
     for comp in computations {
         validate_identifier("node", comp.id.as_str())?;
-        validate_identifier("workspace", comp.workspace.as_str())?;
+        let workspace = comp.workspace.unwrap_or_else(|| default_workspace.clone());
+        validate_identifier("workspace", workspace.as_str())?;
+        if let Some(port) = comp.duplicate_binding {
+            return Err(GraphError::DuplicateBinding {
+                node: comp.id,
+                port,
+            });
+        }
+        if let Scope::Keyed { domain, key } = &comp.scope {
+            validate_identifier("scope_domain", domain)?;
+            validate_identifier("scope_key", key)?;
+        }
         validate_identifier("selection", comp.selection.as_str())?;
         if nodes.contains_key(&comp.id) {
             return Err(GraphError::DuplicateNode { node: comp.id });
@@ -553,7 +566,7 @@ fn validate_computations(
             comp.id.clone(),
             GraphNode::Computation(ComputationNode {
                 id: comp.id,
-                workspace: comp.workspace,
+                workspace,
                 selection: comp.selection,
                 computation: comp.computation,
                 scope: comp.scope,
@@ -664,52 +677,46 @@ fn compute_deterministic_topo_order(
     Ok((order, rank))
 }
 
-fn cycle_dfs(
-    dag: &DiGraph<NodeId, PortName>,
-    node: NodeIndex,
-    state: &mut [u8],
-    stack: &mut Vec<NodeIndex>,
-) -> Option<Vec<NodeId>> {
-    state[node.index()] = 1;
-    stack.push(node);
-
-    let mut neighbors: Vec<NodeIndex> = dag.neighbors_directed(node, Direction::Outgoing).collect();
-    neighbors.sort_by(|&a, &b| dag[a].cmp(&dag[b]));
-    neighbors.dedup();
-
-    for next in neighbors {
-        if state[next.index()] == 1 {
-            if let Some(pos) = stack.iter().position(|&x| x == next) {
-                let mut cycle: Vec<NodeId> =
-                    stack[pos..].iter().map(|&idx| dag[idx].clone()).collect();
-                cycle.push(dag[next].clone());
-                return Some(cycle);
-            }
-        } else if state[next.index()] == 0
-            && let Some(cycle) = cycle_dfs(dag, next, state, stack)
-        {
-            return Some(cycle);
-        }
-    }
-
-    stack.pop();
-    state[node.index()] = 2;
-    None
-}
-
-/// Extract a deterministic directed cycle path `v0 -> v1 -> ... -> v0` from a cyclic graph.
+/// Extract a deterministic directed cycle path without consuming a call frame per node.
 fn find_deterministic_cycle_path(dag: &DiGraph<NodeId, PortName>) -> Vec<NodeId> {
-    let mut state = vec![0u8; dag.node_count()];
-    let mut stack: Vec<NodeIndex> = Vec::new();
+    let frame = |node| {
+        let mut neighbors: Vec<_> = dag.neighbors_directed(node, Direction::Outgoing).collect();
+        neighbors.sort_unstable_by(|&a, &b| dag[a].cmp(&dag[b]));
+        neighbors.dedup();
+        (node, neighbors.into_iter())
+    };
+    let mut visited = vec![false; dag.node_count()];
+    let mut active = vec![None; dag.node_count()];
+    let mut stack = Vec::new();
+    let mut starts: Vec<_> = dag.node_indices().collect();
+    starts.sort_unstable_by(|&a, &b| dag[a].cmp(&dag[b]));
 
-    let mut all_nodes: Vec<NodeIndex> = dag.node_indices().collect();
-    all_nodes.sort_by(|&a, &b| dag[a].cmp(&dag[b]));
-
-    for start in all_nodes {
-        if state[start.index()] == 0
-            && let Some(cycle) = cycle_dfs(dag, start, &mut state, &mut stack)
-        {
-            return cycle;
+    for start in starts {
+        if visited[start.index()] {
+            continue;
+        }
+        visited[start.index()] = true;
+        active[start.index()] = Some(0usize);
+        stack.push(frame(start));
+        while let Some((node, neighbors)) = stack.last_mut() {
+            let Some(next) = neighbors.next() else {
+                active[node.index()] = None;
+                stack.pop();
+                continue;
+            };
+            if let Some(pos) = active[next.index()] {
+                let mut cycle: Vec<_> = stack[pos..]
+                    .iter()
+                    .map(|(idx, _)| dag[*idx].clone())
+                    .collect();
+                cycle.push(dag[next].clone());
+                return cycle;
+            }
+            if !visited[next.index()] {
+                visited[next.index()] = true;
+                active[next.index()] = Some(stack.len());
+                stack.push(frame(next));
+            }
         }
     }
 
