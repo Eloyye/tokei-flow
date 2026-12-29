@@ -2,12 +2,19 @@ name: CI
 
 on:
   push:
-    branches: [main, "m1/**"]
+    branches: [main, "m*/**"]
   pull_request:
   schedule:
     # Weekly extended verification sweep (Mondays 05:00 UTC)
     - cron: "0 5 * * 1"
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -58,6 +65,9 @@ jobs:
           cargo run --locked --example basic_incremental
           cargo run --locked --example video_pipeline
 
+      - name: Verify benchmarks compile cleanly
+        run: cargo bench --locked --workspace --no-run
+
       - name: Verify rustdoc builds cleanly
         env:
           RUSTDOCFLAGS: "-D warnings"
@@ -97,10 +107,15 @@ jobs:
         run: |
           LLVM_BIN="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/host:/ {print $2}')/bin"
           mkdir -p /tmp/tokeiflow-cov
+          mapfile -t BINS < <(
+            RUSTFLAGS="-C instrument-coverage" LLVM_PROFILE_FILE="/tmp/tokeiflow-cov/build-%p-%m.profraw" \
+              cargo test --locked --all-features --no-run --message-format=json --target-dir /tmp/tokeiflow-cov/target \
+              | jq -r 'select(.profile.test == true and .executable != null) | .executable'
+          )
+          rm -f /tmp/tokeiflow-cov/build-*.profraw
           RUSTFLAGS="-C instrument-coverage" LLVM_PROFILE_FILE="/tmp/tokeiflow-cov/tf-%p-%m.profraw" \
             cargo test --locked --all-features --target-dir /tmp/tokeiflow-cov/target
           "$LLVM_BIN/llvm-profdata" merge -sparse /tmp/tokeiflow-cov/*.profraw -o /tmp/tokeiflow-cov/merged.profdata
-          mapfile -t BINS < <(find /tmp/tokeiflow-cov/target/debug -type f -executable \( -name "tokeiflow-*" -o -name "acceptance_scenarios-*" -o -name "identity_and_contracts-*" -o -name "proptest_differential-*" \) ! -name "*.d")
           ARGS=("${BINS[0]}")
           for b in "${BINS[@]:1}"; do ARGS+=(-object "$b"); done
           "$LLVM_BIN/llvm-cov" report --instr-profile=/tmp/tokeiflow-cov/merged.profdata "${ARGS[@]}" \

@@ -27,8 +27,9 @@ M2 has not begun. No production Python bindings, persistence layer, async runtim
 |---|---|---|
 | `cargo fmt --all -- --check` | Executed — Pass | Configured in `.github/workflows/ci.yml` (`macos-14`) — not run locally |
 | `cargo clippy --locked --all-targets` (default & `--all-features`, `-D warnings`) | Executed — Pass (0 warnings) | Configured in CI — not run locally |
-| `cargo test --locked` (default & `--all-features`, unit + integration + proptest + doctest) | Executed — Pass (25/25 tests) | Configured in CI — not run locally |
+| `cargo test --locked` (default & `--all-features`, unit + integration + proptest + doctest) | Executed — Pass (27/27 tests) | Configured in CI — not run locally |
 | `cargo run --locked --example basic_incremental` & `video_pipeline` | Executed — Pass | Configured in CI — not run locally |
+| `cargo bench --locked --workspace --no-run` (compile check) | Executed — Pass | Configured in CI — not run locally |
 | `RUSTDOCFLAGS="-D warnings" cargo doc --locked --no-deps --all-features` | Executed — Pass (0 warnings) | Configured in CI — not run locally |
 | Extended `PROPTEST_CASES=1024` differential sweep | Executed — Pass | Configured in CI extended job (Linux) |
 | `cargo kani --tests -p tokeiflow` (5 harnesses) | Executed — Pass (5/5 verified) | Configured in CI extended job (Linux) |
@@ -45,7 +46,7 @@ M2 has not begun. No production Python bindings, persistence layer, async runtim
 |---|---|---|---|
 | Exhaustive predicate unit tests | `crates/tokeiflow/src/decision.rs` | Complete finite-domain checks over all 10 port-readiness pairs, all 2,048 `ReuseCheckInput` bit combinations, conflict checks, and edge-pruning combinations | 3/3 Pass |
 | Acceptance scenarios A–G & M0 trace | `crates/tokeiflow/tests/acceptance_scenarios.rs` | Scenarios A (basic incremental + undo), B (change pruning + independent propagation), C (diamond + cross-target sharing), D (8-stage multi-segment video workflow + global tracking + M0 13-step trace), E (float32 conflict, threshold-crossing counterexample, versioned canonicalizer), F (invalid graphs/cycles/ports/schemas/workspaces/`NaN`), G (side-effect-free planning + deferred decisions + 4-state optional inputs) | 11/11 Pass |
-| Identity, contracts, and API boundaries | `crates/tokeiflow/tests/identity_and_contracts.rs` | A05 semantic-field mutation sensitivity & port/param permutation invariance, prefix-free canonical encoding, `CachePolicy::Disabled`, `ForceMode`, conflict recovery via `invalidate_key`, mismatched-dependency refusal, `DynamicValue`/custom schemas, `serde` JSON round-trip | 7/7 Pass |
+| Identity, contracts, and API boundaries | `crates/tokeiflow/tests/identity_and_contracts.rs` | A05 semantic-field mutation sensitivity & port/param permutation invariance, prefix-free canonical encoding, `CachePolicy::Disabled`, `ForceMode`, conflict recovery via `invalidate_key`, mismatched-dependency refusal, `Engine::with_catalog` topology-rebuild carryover & conflict/version safety, `DynamicValue`/custom schemas, `serde` JSON round-trip | 9/9 Pass |
 | Property-based & differential oracle | `crates/tokeiflow/tests/proptest_differential.rs` | Randomized DAG topologies (2–4 inputs, 3–6 computations with quantizers, fallible ops, uncached ops, optional ports) and 15–35 step traces (edits, undos, unavailable/absent/failed toggles, invalidations, forced recomputations) verified step-by-step against independent `tests/common/reference_oracle.rs` | 3/3 Pass (128 default cases & 1,024 extended cases, 0 mismatches) |
 | Rustdoc example | `crates/tokeiflow/src/lib.rs` | Public Scenario A crate-level example | 1/1 Pass |
 | Runnable standalone examples | `examples/basic_incremental.rs`, `examples/video_pipeline.rs` | End-to-end native Rust usage with zero Python or `pb-tokei` dependencies | 2/2 Pass |
@@ -87,15 +88,15 @@ Per corrected Q72-C (`docs/verification/strategy.md#coverage-policy`), coverage 
 |---|---|---:|---:|---|
 | `decision.rs` | Critical | 13 / 13 (100.0%) | **100.00%** (181/181) | Full line, function, exhaustive truth-table, and Kani coverage |
 | `graph.rs` | Critical | 53 / 60 (88.3%) | **93.87%** (521/555) | Uncovered lines are mostly defensive unreachable/post-validation fallbacks and `TypedNodeRef::clone`/`into_id` convenience methods |
-| `engine.rs` | Critical | 59 / 64 (92.2%) | **93.50%** (1,151/1,231) | Uncovered lines are defensive post-validation `UnknownNode` guards and `CatalogSlot` defensive fallback arms |
+| `engine.rs` | Critical | 62 / 67 (92.5%) | **93.56%** (1,163/1,243) | Uncovered lines are defensive post-validation `UnknownNode` guards and `CatalogSlot` defensive fallback arms |
 | `value.rs` | Critical | 81 / 86 (94.2%) | **93.36%** (422/452) | Uncovered lines are `Debug` formatting impls and minor helper accessors |
-| `catalog.rs` | Critical | 13 / 16 (81.2%) | **85.71%** (102/119) | Uncovered lines are utility accessors (`len`, `is_empty`, `get_artifact`) and conflict-on-already-conflicted guard |
+| `catalog.rs` | Critical | 16 / 18 (88.9%) | **89.06%** (114/128) | Uncovered lines are utility accessors (`is_empty`, `get_artifact`) and conflict-on-already-conflicted guard |
 | `computation.rs` | Core API | 36 / 48 (75.0%) | 75.00% (207/276) | Uncovered lines are `Debug` impls and parameter-error formatting branches |
 | `input.rs` | Core API | 8 / 12 (66.7%) | 68.52% (37/54) | Uncovered lines are convenience constructors (`pending`, `failed`) and `Display` branches |
-| `id.rs` | Core API | 25 / 39 (64.1%) | 66.67% (108/162) | Uncovered lines are `Display`/`AsRef`/`to_hex` formatting helpers and malformed-hex `serde` error branches |
+| `id.rs` | Core API | 25 / 39 (64.1%) | 67.28% (109/162) | Uncovered lines are `Display`/`AsRef`/`to_hex` formatting helpers and malformed-hex `serde` error branches |
 | `explain.rs` | Core API | 10 / 18 (55.6%) | 61.90% (39/63) | Uncovered lines are helper query filters (`blocked_nodes`, `executed_nodes`, `reused_nodes`, `node_plan`) |
 | `error.rs` | Diagnostics | 1 / 3 (33.3%) | 35.29% (6/17) | Uncovered lines are `Display` helpers (`format_cycle_path`, `FloatIssue::fmt`) |
-| **Total** | — | **299 / 359 (83.3%)** | **89.20%** (2,774/3,110) | Production crate only (tests, examples, benches, dependencies excluded) |
+| **Total** | — | **305 / 364 (83.8%)** | **89.40%** (2,799/3,131) | Production crate only (tests, examples, benches, dependencies excluded) |
 
 ### Targeted mutation audit (10 high-risk correctness mutants)
 
@@ -159,7 +160,7 @@ Executed via `cargo bench --bench engine_benchmarks` (optimized release profile,
 
 ### Remaining risks and technical debt
 1. **Unbounded in-memory catalog retention:** M1 retains all historical validated entries in memory until explicitly invalidated (`invalidate_node`, `invalidate_key`, `clear_catalog`). Bounded memory budgets and LRU/pin-aware eviction are intentionally deferred to M4.
-2. **Immutable graph topology after `GraphBuilder::build`:** Dynamic graph edits (such as splitting/merging play segments during an editing session in `pb-tokei`) currently require constructing a new `DependencyGraph` (or transferring the `Catalog` across graphs). For M2/M3, we should decide whether `Engine` should support `with_catalog(graph, catalog)` to preserve historical cache entries cleanly across topology updates (segment split/merge/add/remove).
+2. **Immutable graph topology after `GraphBuilder::build`:** Dynamic graph edits (such as splitting/merging play segments during an editing session in `pb-tokei`) build a new validated `DependencyGraph` and carry over cached results safely via `Engine::with_catalog(new_graph, old_engine.into_catalog())` (or `old_engine.catalog().clone()`), preserving compatible historical entries and quarantined conflicts while continuing `AttemptId` monotonically.
 3. **macOS arm64 not executed locally:** All local verification ran on Linux x86-64. GitHub Actions CI is configured for `macos-14` (arm64) and `ubuntu-latest` (x86-64) and will exercise macOS arm64 once pushed/run in CI.
 4. **Input `Exact` equivalence re-hashing on large sweeps:** Noted in §5 above; straightforward optimization if multi-hundred-segment full-sweep latency becomes hot in M3.
 
@@ -169,5 +170,5 @@ Executed via `cargo bench --bench engine_benchmarks` (optimized release profile,
 
 **Evidence supports proceeding to M2 upon product owner review:**
 - All 15 M1 Definition-of-Done items are verified locally on Linux x86-64.
-- The core API (`ValueSchema`, `DynamicValue`, `ValueEnvelope`, `ComputationDefinition::builder_with_schema`, `InputState`, `Plan`, `EvaluationExplanation`, optional `serde`) was designed without Rust-only `TypeId` leakage, giving M2's PyO3 binding layer a clean, safe descriptor boundary.
-- Before beginning M2, the product owner should review M1 (particularly `Engine` graph-update / catalog-carryover ergonomics for segment splits in M3) and explicitly authorize moving to M2.
+- The core API (`ValueSchema`, `DynamicValue`, `ValueEnvelope`, `ComputationDefinition::builder_with_schema`, `Engine::with_catalog`, `InputState`, `Plan`, `EvaluationExplanation`, optional `serde`) was designed without Rust-only `TypeId` leakage, giving M2's PyO3 binding layer a clean, safe descriptor boundary.
+- Before beginning M2, the product owner should review M1 and explicitly authorize merging and moving to M2.
