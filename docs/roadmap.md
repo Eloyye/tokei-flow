@@ -2,19 +2,19 @@
 
 [Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md) · [Verification strategy](verification/strategy.md)
 
-**The first usable MVP ends at M3.** M0–M3 form the initial development sequence. M4–M8 describe conditional capabilities. The [M0 review packet](milestones/M0-findings.md) is ready. M1 awaits review.
+**The first usable MVP ends at M3.** M0–M3 form the initial development sequence. M4–M8 describe conditional capabilities. M0 has been accepted ([ADR 0001](decisions/0001-m0-engine.md)), and **M1 is implemented and awaiting review** ([M1 core design](milestones/M1-core.md) · [M1 findings](milestones/M1-findings.md)). M2 has not begun.
 
-| Milestone | Deliverable | Prerequisite |
-|---|---|---|
-| M0 | Workload baseline and architecture decision | Representative fixtures and access to the pinned reference for host claims |
-| M1 | Standalone Rust evaluator | M0 engine decision |
-| M2 | Python binding and developer workflow | M1 behavior and M0 packaging experiment |
-| M3 | Interactive manager and two-stage trial | M2 conformance, opt-in host integration |
-| M4 | Durable, pluggable result storage | Evidence of value across restarts |
-| M5 | Temporal coverage and worker-aware reuse | Measured opportunity and trustworthy input contracts |
-| M6 | Advanced interactive scheduling | Measured responsiveness or capacity problem |
-| M7 | External execution adapters | Confirmed need, sole journal owner, recovery and approval contracts |
-| M8 | Inspection, snapshots and wider adoption | Demonstrated use and maintenance capacity for each addition |
+| Milestone | Deliverable | Status | Prerequisite |
+|---|---|---|---|
+| M0 | Workload baseline and architecture decision | Accepted ([ADR 0001](decisions/0001-m0-engine.md)) | Representative fixtures and access to the pinned reference for host claims |
+| M1 | Standalone Rust evaluator | Implemented — awaiting review ([M1 findings](milestones/M1-findings.md)) | M0 engine decision |
+| M2 | Python binding and developer workflow | Not started | M1 review approval and M0 packaging experiment |
+| M3 | Interactive manager and two-stage trial | Not started | M2 conformance, opt-in host integration |
+| M4 | Durable, pluggable result storage | Conditional | Evidence of value across restarts |
+| M5 | Temporal coverage and worker-aware reuse | Conditional | Measured opportunity and trustworthy input contracts |
+| M6 | Advanced interactive scheduling | Conditional | Measured responsiveness or capacity problem |
+| M7 | External execution adapters | Conditional | Confirmed need, sole journal owner, recovery and approval contracts |
+| M8 | Inspection, snapshots and wider adoption | Conditional | Demonstrated use and maintenance capacity for each addition |
 
 At each review, record the evidence, remaining risks and a decision to continue, revise, defer or stop. A failing correctness case blocks the affected path. Keep a conservative fallback while investigating.
 
@@ -22,11 +22,13 @@ At each review, record the evidence, remaining risks and a decision to continue,
 
 Follow the [investigation brief](milestones/M0-validation.md). Inventory the existing application, capture replayable workloads, compare Rust engine candidates, try Python packaging and record trade-offs. Use synthetic equivalents where host evidence is unavailable. Mark the resulting limits explicitly.
 
-**Continue** when a shared problem has a reproducible example, an engine can express the required decisions, and there is a viable path to Python packaging. **Reconsider** if the simpler alternative is a small host change or both candidates require maintaining two independent descriptions of the graph.
+**Outcome.** Accepted under M0-Q1, M0-Q2, and M0-Q3 ([ADR 0001](decisions/0001-m0-engine.md)): proceed with an explicit `petgraph`-backed Rust graph, exact numerical identity by default with opt-in versioned canonicalization, and narrowed M1 scope.
 
 ## M1 · Rust core
 
 Deliver the smallest independently usable evaluator. Implement typed registration and graph validation, parameterized targets, immutable inputs, in-memory identity and cache lookup, demand-driven evaluation, change pruning, historical reuse and structured reasons. Include a simple independent evaluator and generated edits. Avoid worker infrastructure in the pure planner.
+
+**Implementation.** Delivered in [`crates/tokeiflow`](../crates/tokeiflow/Cargo.toml). See [M1 core design](milestones/M1-core.md) for architecture and identity contracts and [M1 findings](milestones/M1-findings.md) for acceptance scenarios, differential testing, Kani proofs, coverage, mutation results, and benchmarks.
 
 **Demonstration.** Let C = 2 × A, D = B + 5 and E = C + D. Start at A = 5 and B = 10. Keep the three results resident for this demonstration.
 

@@ -1,14 +1,22 @@
 # ADR 0001 · M0 engine and binding recommendation
 
-**Status** · Proposed for review, 29 December 2026. M1 has not started.
+**Status** · **Accepted** (M0-Q1, M0-Q2, M0-Q3), 29 December 2026. M1 implemented and awaiting review.
 
-[Investigation findings](../milestones/M0-findings.md) · [Specifications](../rfcs/0001-tokeiflow.md) · [Reproduction](../../experiments/m0/README.md)
+[Investigation findings](../milestones/M0-findings.md) · [M1 architecture](../milestones/M1-core.md) · [Specifications](../rfcs/0001-tokeiflow.md) · [Reproduction](../../experiments/m0/README.md)
 
-## Recommendation
+## Accepted decisions
 
-If the project continues, use an explicit graph of typed inputs in Rust. Use a small graph primitive for validation and ordering. Start with the tested petgraph candidate. Keep prior result identities, desired bindings and the reasons for a decision in one inspectable representation. Use PyO3 with maturin for the first Python boundary. Preserve the algorithms and worker ownership in the host.
+Following review of the M0 findings, the product owner explicitly confirmed:
 
-First agree how to treat values changed by persistence. Keep separate evidence for fresh and decoded payloads until the host declares a canonical representation and demonstrates downstream equivalence. Do not silently introduce a floating-point tolerance.
+1. **M0-Q1 — Incremental computation engine.** Build an explicit directed acyclic dependency graph in Rust using `petgraph` as the initial graph primitive. TokeiFlow owns its incremental computation semantics (validity, invalidation, historical reuse, change pruning, provenance, and structured explanations). Salsa remains a possible future alternative if new evidence justifies reconsideration; it is excluded from M1.
+2. **M0-Q2 — Numerical representation and equivalence.** Use exact identity and equality by default with no framework-wide floating-point tolerance. Allow explicitly declared and versioned canonicalization where justified. Account for differing numerical representations between freshly computed and disk-restored results, and never assume matching computation keys imply identical output representations.
+3. **M0-Q3 — Project continuation.** Proceed with the narrowed M1 scope as an independently usable native Rust core and internal engineering milestone. M3 remains the first genuinely usable interactive MVP.
+
+## Recommendation (M0 basis)
+
+Use an explicit graph of typed inputs in Rust. Use a small graph primitive for validation and ordering, starting with `petgraph`. Keep prior result identities, desired bindings, and the reasons for each decision in one inspectable representation. Use PyO3 with maturin for the first Python boundary (M2). Preserve algorithms and worker ownership in the host.
+
+Keep separate evidence for fresh and decoded payloads until the adapter declares a versioned canonical representation and demonstrates downstream equivalence. Do not silently introduce a floating-point tolerance.
 
 ## Comparison
 
@@ -41,4 +49,4 @@ The [explicit probe](../../experiments/m0/src/explicit.rs) uses one reusable eig
 
 Both platform checks passed a numeric artifact handle to an unchanged Python callback, preserved typed errors and released the callback after the registration was dropped. A relocated macOS backend imported the pinned ball service and called the actual frame sampler. This supports a descriptor-sized interface. It leaves async cancellation, thread handoff, array retention, callback cycles, free-threaded Python and the complete desktop distribution unverified.
 
-Use a standalone native consumer as a continuing constraint. The experiments install no package into pb-tokei. This recommendation does not authorize a migration, dependency change in the host, release or M1 implementation.
+Use a standalone native consumer as a continuing constraint. Neither M0 experiments nor M1 install any package into pb-tokei or modify the host checkout. M1 authorization was subsequently recorded under M0-Q3 above.

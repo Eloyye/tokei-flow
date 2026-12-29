@@ -1,0 +1,151 @@
+# M1 · Core incremental computation engine
+
+[Documentation index](../../README.md) · [RFC 0001](../rfcs/0001-tokeiflow.md) · [ADR 0001](../decisions/0001-m0-engine.md) · [M1 findings](M1-findings.md)
+
+**Status:** Implemented on branch `m1/core-engine`, awaiting product owner review before M2.
+
+## 1. Workspace and module structure
+
+TokeiFlow M1 is structured as a Rust 2024 virtual Cargo workspace (`Cargo.toml`, `rust-version = "1.88"`, `unsafe_code = "forbid"`) containing a single focused library crate `crates/tokeiflow`. The historical M0 investigation lives in `experiments/m0` and is explicitly excluded from the production workspace so `salsa`, PyO3 probes, and M0 fixtures cannot leak into the core library or `Cargo.lock`.
+
+```text
+crates/tokeiflow/
+├── src/
+│   ├── lib.rs           # Public facade, rustdoc overview, re-exports
+│   ├── id.rs            # TargetId, NodeId, WorkspaceId, SemanticVersion, Revision,
+│   │                    #   Generation, AttemptId, Digest, ComputationKey, ArtifactId, PlanId
+│   ├── value.rs         # ValueSchema, CanonicalEncoder, FlowValue, DynamicValue,
+│   │                    #   ValueEnvelope, EquivalenceContract, Canonicalizer
+│   ├── input.rs         # Four-state InputState<T>, UnavailabilityReason, FailureInfo, InputSnapshot
+│   ├── error.rs         # Actionable typed diagnostics (IdentityError, GraphError, ComputationError, EvalError)
+│   ├── decision.rs      # Pure, allocation-free, Kani-verified decision predicates
+│   ├── computation.rs   # ComputationDefinition, PortSpec, PortKind, Scope, CachePolicy, Parameters, Invocation
+│   ├── graph.rs         # petgraph-backed DependencyGraph, GraphBuilder, validation, reachable subgraphs
+│   ├── catalog.rs       # In-memory Catalog, DependencyEvidence, conflict quarantine, inspection
+│   ├── explain.rs       # Structured Plan, EvaluationExplanation, ReuseSource, MissReason, BlockReason, PrunedEdge
+│   └── engine.rs        # Demand-driven Engine: input updates, side-effect-free planning, synchronous evaluation
+├── examples/
+│   ├── basic_incremental.rs  # Scenario A runnable walkthrough
+│   └── video_pipeline.rs     # Scenario D 8-stage video analysis walkthrough
+├── benches/
+│   └── engine_benchmarks.rs  # Reproducible 15-workload release benchmark suite
+└── tests/
+    ├── common/reference_oracle.rs  # Independent clean-run reference evaluator
+    ├── acceptance_scenarios.rs     # Scenarios A–G + M0 13-step trace replay
+    ├── identity_and_contracts.rs   # A05 key sensitivity, canonical encoding, policies, serde export
+    └── proptest_differential.rs    # Randomized DAG + edit/undo differential verification
+```
+
+### Dependency justifications
+
+| Crate | Scope | Version | Responsibility |
+|---|---|---|---|
+| `petgraph` (`default-features = false, features = ["std"]`) | Runtime | `0.8.3` | Directed graph storage (`DiGraph`), neighbor traversal, and reachability (accepted in ADR 0001 / M0-Q1). |
+| `blake3` | Runtime | `1.8.9` | Fast, deterministic, cryptographic-strength persistent digest with domain separation (`Hasher::new_derive_key`). |
+| `thiserror` | Runtime | `2.0.27` | Ergonomic `std::error::Error` and `Display` derivation for typed diagnostics. |
+| `serde` (optional feature `serde`) | Optional | `1.0.230` | Optional serialization of identities, plans, explanations, and inspection snapshots for future CLI/Python tooling. |
+| `proptest` | Dev-only | `1.12.0` | Property-based and differential testing across randomized DAGs and edit traces (Q63). |
+| `serde_json` | Dev-only | `1.0.157` | JSON round-trip verification of structured inspection and explanation exports. |
+
+No database, async runtime, Python binding, or `pb-tokei` dependency exists in M1.
+
+## 2. Typing strategy: compile-time ergonomics vs runtime validation
+
+Heterogeneous computation graphs must combine nodes of different domain types (integers, strings, calibration structures, ball paths, optional player tracks) and remain compatible with future cross-language consumers (Python in M2) and durable persistence (M4).
+
+TokeiFlow M1 adopts a **two-layer hybrid design**:
+
+1. **Language-independent runtime schema layer (`ValueSchema` + `ValueEnvelope` + `DynamicValue`).**
+   - Every value carries a stable, versioned `ValueSchema { name, version }` rather than Rust's unstable `std::any::TypeId`.
+   - `ValueEnvelope` holds an `Arc`-backed immutable payload alongside eagerly computed `ContentDigest` and `ArtifactId`. Cloning across graph edges is `O(1)`.
+   - `DynamicValue` enables foreign-language adapters (M2) and fixtures to express structured descriptors without defining Rust structs.
+   - `GraphBuilder::build` validates every port edge's schema at graph construction time (`GraphError::IncompatiblePortSchema`), and `Engine::set_input_state` / `Engine::evaluate` validate input and output schemas at runtime.
+2. **Compile-time typed Rust layer (`FlowValue` + `TypedNodeRef<T>`).**
+   - Rust callers implement `FlowValue` for domain structs (standard primitives, `String`, `Vec<T>`, `Option<T>`, `BTreeMap`, `BTreeSet`, `(A, B)`, `ByteBlob`, and `DynamicValue` are built in; `HashMap`/`HashSet` are deliberately omitted to prevent nondeterministic iteration in persistent identities).
+   - `GraphBuilder::add_input_with_value::<T>`, `add_typed_node::<T>`, `NodeBuilder::bind_ref`, `Engine::set_typed_input`, and `Engine::evaluate_typed` provide compile-time type safety and ergonomic downcasting without boilerplate.
+
+**Trade-off:** Port names inside closures (`inv.get::<T>("port")?`) and `NodeBuilder::bind_ref("port", &handle)` still match port names by string rather than encoding entire DAG shapes in Rust's type system. This keeps arbitrary heterogeneous graphs, parameterized multi-segment topologies (hundreds of segments), and future Python bindings simple while preserving full static validation on `GraphBuilder::build()`.
+
+## 3. Identity and equivalence semantics (M0-Q2)
+
+### Separation of identities (RFC 0001 §5)
+
+| Type | Domain context | Purpose | Enters `ComputationKey`? |
+|---|---|---|---|
+| `TargetId` | — | Logical view (`workspace`, `node`, `selection`) | Workspace only (not node label) |
+| `Revision` | — | Monotonic input mutation counter | **No** |
+| `Generation` | — | Monotonic evaluation request counter (advances on undo) | **No** |
+| `AttemptId` | — | Unique per execution try | **No** |
+| `ContentDigest` | `tokeiflow.v1.value.content` | Exact canonical digest of value + schema | Via `EquivalenceDigest` |
+| `ArtifactId` | `tokeiflow.v1.artifact.id` | Exact output payload + schema identity | Downstream keys use effective digest |
+| `EquivalenceDigest` | `tokeiflow.v1.equivalence.{exact,canonical}` | Contract-scoped comparison class | **Yes** (upstream inputs) |
+| `ComputationKey` | `tokeiflow.v1.computation.key` | Semantic computation identity | — |
+| `PlanId` | `tokeiflow.v1.plan.id` | Deterministic identity of a reviewed plan | — |
+
+### Canonical encoding rules
+
+`CanonicalEncoder` writes a prefix-free, type-tagged byte stream into a domain-separated BLAKE3 hasher (`VALUE_ENCODING_VERSION = 1`, `KEY_ENCODING_VERSION = 1`):
+
+- **Integers:** 1-byte type tag + fixed-width little-endian bytes (`i32`, `i64`, `u8`, `u32`, `u64` never collide).
+- **Strings and bytes:** 1-byte tag + 8-byte little-endian length + raw bytes (prevents `("ab", "c")` vs `("a", "bc")` collisions).
+- **Ordered collections (`Vec<T>`, tuples):** length-prefixed in exact element order.
+- **Unordered maps and sets (`BTreeMap`, `BTreeSet`, named ports, parameters):** deterministically sorted by key/element before encoding.
+- **Optional absence:** explicit discriminant tags (`0x01` available vs `0x02` intentionally absent).
+- **Floating-point policy (M0-Q2):**
+  - `f32` and `f64` carry distinct type tags and encode exact IEEE-754 little-endian bit patterns (`to_bits().to_le_bytes()`).
+  - `NaN` values are always rejected immediately with `IdentityError::AmbiguousFloat { issue: FloatIssue::Nan }`.
+  - No global floating-point tolerance exists. A fresh `f64` coordinate and a float32-restored coordinate (`(x as f32) as f64`) produce distinct `ContentDigest`s and `ArtifactId`s, preventing silent false cache hits across classification thresholds.
+  - Even `-0.0` and `+0.0` remain conservatively distinct under exact IEEE-754 bits unless an explicit canonicalizer normalizes them.
+
+### Explicit versioned canonicalization and conflict quarantine
+
+- By default, every computation uses `EquivalenceContract::Exact`.
+- A stage may explicitly declare `EquivalenceContract::Canonicalized(Arc<dyn Canonicalizer>)` (or `TypedCanonicalizer`) with a stable `contract_id` and `SemanticVersion`. Both the exact `ArtifactId` (exact payload) and the contract-scoped `EquivalenceDigest` are preserved in provenance and explanations. Bumping `contract_version` invalidates downstream cache hits.
+- **Matching `ComputationKey` never implies identical outputs:** if `Catalog::record` observes two differing exact `ContentDigest`s for the same `ComputationKey` (for instance, a fresh `f64` output followed by a float32-restored payload injected via `Engine::record_external_evidence`), the catalog refuses to overwrite the existing entry, quarantines the key as `CatalogSlot::Conflicted`, returns `EvalError::ConflictingEvidence`, and blocks subsequent reuse until explicitly cleared via `Engine::invalidate_key`.
+
+### Fields participating in `ComputationKey`
+
+1. `KEY_ENCODING_VERSION`
+2. `workspace` (`WorkspaceId`)
+3. `computation_kind` and `SemanticVersion` (`major`, `minor`, `patch`)
+4. `output_schema` (`name`, `version`)
+5. `equivalence_contract` descriptor (`contract_id`, `version`, `is_exact`)
+6. `scope` (`Agnostic`, `Global`, or `Keyed { domain, key }`)
+7. Sorted `parameters` (key, schema, exact `ContentDigest`)
+8. Sorted named `ports` (port name, port schema, required/optional flag, and either `Available` + upstream `EquivalenceContractDescriptor` + upstream `EquivalenceDigest`, or `IntentionallyAbsent`)
+
+Because `NodeId` is excluded for `Scope::Agnostic` nodes, compatible targets sharing identical inputs and parameters automatically reuse each other's validated results (`ReuseSource::SharedFromTarget`). Nodes that semantically depend on a segment or span declare `Scope::keyed("segment", id)` so their keys remain distinct.
+
+## 4. Dependency graph, traversal, and four-state inputs
+
+- `DependencyGraph` stores nodes and port-labeled edges inside `petgraph::graph::DiGraph<NodeId, PortName>`.
+- `GraphBuilder::build` validates uniqueness, schemas, required/optional port contracts, workspace boundaries, and acyclicity. If a cycle exists, deterministic DFS extracts a concrete simple cycle path (`A -> B -> C -> A`).
+- A deterministic Kahn topological sort (min-heap ordered by `NodeId`) assigns every node a `topo_rank` at build time.
+- Requesting a target extracts only its upstream closure via reverse BFS (`Direction::Incoming`) and sorts those reachable nodes by `topo_rank`. Single-target lookup on a 300-segment (1,809-node) graph therefore touches only the ~10 reachable nodes (`O(V_reach log V_reach + E_reach)`).
+- Authoritative inputs and upstream outcomes follow the four-state `InputState` contract:
+  - `Available(ValueEnvelope)`: satisfies required and optional ports.
+  - `IntentionallyAbsent`: satisfies optional ports only (distinctly encoded in `ComputationKey`); rejected on required ports.
+  - `Unavailable(UnavailabilityReason)`: blocks strict evaluation on both required and optional ports; never coerces to `IntentionallyAbsent`. Structured `UnavailabilityReason::Pending { desired }` prepares the boundary for M3 provisional previews.
+  - `Failed(FailureInfo)`: blocks downstream consumers until inputs change or the failing node recovers.
+
+## 5. Planning, execution, change pruning, and explanations
+
+- **Side-effect-free planning (`Engine::plan(&self, target)`):** Because `plan` takes `&self`, Rust's borrow checker statically prevents catalog or state mutation, and the planner never calls any computation closure. Nodes whose inputs are already known resolve to `Reuse`, `Execute`, or `Blocked`; nodes downstream of an `Execute` or `Deferred` node resolve to `Deferred { waiting_on }`. Blocking strictly dominates deferral.
+- **Demand-driven synchronous evaluation (`Engine::evaluate(&mut self, target)`):**
+  - Mutating inputs (`set_input`, `set_input_absent`, `set_input_unavailable`, `set_input_failed`) only updates `InputSnapshot` and advances `Revision` without running computations.
+  - Evaluating walks reachable nodes in deterministic topological order, delegates readiness, reuse, conflict, and edge-propagation decisions to the pure predicates in `src/decision.rs`, executes only cache-missing (or forced / `CachePolicy::Disabled`) nodes, and records validated outputs in the in-memory `Catalog`.
+  - **Change pruning:** Because downstream `ComputationKey`s incorporate upstream effective `EquivalenceDigest`s (not upstream `ComputationKey`s), an upstream recomputation that produces an equivalent output leaves unaffected downstream keys unchanged. `evaluate_edge_propagation` records a `PrunedEdge` while `aggregate_node_propagation` guarantees that pruning on port A never silences an independent change on port B.
+  - **Historical reuse:** Undo/redo advances `Revision` and `Generation` without modifying semantic keys, so `Catalog` lookups immediately recover previously validated results (`ReuseSource::HistoricalCatalog`) with zero algorithm executions.
+  - **Catalog carryover across graph rebuilds (`Engine::with_catalog`, `Engine::catalog`, `Engine::into_catalog`):** Because validated `DependencyGraph` topology is immutable after `GraphBuilder::build`, callers that add, split, or merge segments can build a new validated graph and carry the existing `Catalog` over via `Engine::with_catalog(new_graph, old_engine.into_catalog())` (or clone `old_engine.catalog()`). Every carried-over entry is still verified against all 7 compatibility checks (key, workspace, kind, version, output schema, equivalence contract, and dependency provenance), quarantined conflicts remain blocked, and new `AttemptId`s continue monotonically above carried-over attempts.
+- **Structured explanations:** `Plan` and `EvaluationExplanation` expose typed reasons (`ReuseSource`, `MissReason`, `ReconsiderationReason`, `BlockReason`, `InputChange`, `PrunedEdge`, `TargetProvenance`) with optional `serde` serialization.
+
+## 6. Explicit M1 exclusions
+
+Per RFC 0001 and the M1 specification, the following are intentionally omitted from M1:
+- Python bindings and maturin packaging (M2)
+- Standalone developer CLI binary (M2)
+- Async coordinator, concurrent execution pools, reactive subscriptions, cancellation, retries, and provisional preview runtime (M3/M6)
+- Persistent disk/database storage, eviction budgets, and crash recovery (M4)
+- Temporal frame-set arithmetic and partial inference assembly (M5)
+- External/cloud execution authorization and job journals (M7)
+- `pb-tokei` integration or media decoding
