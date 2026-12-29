@@ -1,0 +1,15 @@
+[build-system]
+requires = ["maturin>=1.10,<2"]
+build-backend = "maturin"
+
+[project]
+name = "tokeiflow"
+dynamic = ["version"]
+description = "Embeddable incremental computation engine"
+requires-python = ">=3.10"
+
+[tool.maturin]
+manifest-path = "crates/tokeiflow-python/Cargo.toml"
+python-source = "python"
+module-name = "tokeiflow._native"
+locked = true
