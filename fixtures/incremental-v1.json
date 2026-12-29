@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "graph": "C = abs(A), D = C + (B if present else 0)",
+  "steps": [
+    {"a":5, "b":"absent", "plan":"Deferred", "value":5, "calls":["C","D"], "pruned":0, "reason":"InitialEvaluation"},
+    {"a":7, "b":"absent", "plan":"Deferred", "value":7, "calls":["C","D"], "pruned":0, "reason":"NotInCatalog"},
+    {"a":5, "b":"absent", "plan":"Reuse", "value":5, "calls":[], "pruned":0, "reason":"HistoricalCatalog"},
+    {"a":-5, "b":"absent", "plan":"Deferred", "value":5, "calls":["C"], "pruned":1, "reason":"CurrentBinding"},
+    {"a":-5, "b":"pending", "plan":"Blocked", "blocked":"UnavailableDependency"},
+    {"a":-5, "b":"failed", "plan":"Blocked", "blocked":"FailedDependency"},
+    {"a":-5, "b":3, "plan":"Execute", "value":8, "calls":["D"], "pruned":0, "reason":"NotInCatalog"},
+    {"a":-5, "b":"absent", "plan":"Reuse", "value":5, "calls":[], "pruned":0, "reason":"HistoricalCatalog"}
+  ],
+  "identity_v1": {
+    "5": {
+      "artifact": "9d5a47c60def6c5ceb53af8abc36a10ea94ef57ba58d5ed10b48cd8018e1859d",
+      "key": "308aafc9b312600cfc6f3cbe976635c1c0bba30a10b29946ddd91576bebb360f"
+    },
+    "7": {
+      "artifact": "bee94e613d37484c20008922030d79a8250c52f5f67cd5ddd69c0feadc9c0b71",
+      "key": "dd6de7e8d555b9e9664238be131c167f16886d2e76765a9e8e33ef8717061a45"
+    },
+    "8": {
+      "artifact": "17ab76985507df81614002f72c1eccfec8ddb5d0a93ba40c452dbb8463dcbbd9",
+      "key": "c92a2115cdc9a13718073579198a0b5454233358e0d7a3d27d354491f441e6f0"
+    }
+  }
+}

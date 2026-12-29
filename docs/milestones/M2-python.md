@@ -13,3 +13,7 @@ Base is the merged M1 core (6b1c63f). The M2 request authorizes proceeding. Keep
 ### First checkpoint
 
 The adapter, Python API and example are implemented. `maturin build --locked -i python`, installation into .venv and `python -I python/examples/basic_incremental.py` passed locally (25, 29, 25 with 3, 2, 0 executions). Adapter Clippy passed. Start next with the shared fixture and boundary tests, then the offline CLI, CI, documentation and full validation.
+
+### Conformance checkpoint
+
+First binding commit adca3f9. The shared v1 fixture passed in Rust and Python, including exact artifacts, keys, reasons, pruning and blocked inputs. All 16 Python tests passed via `python -I -m unittest discover -s python/tests -v`. Rust `cargo test --locked --all-features --test conformance` and workspace all-feature Clippy passed. Remaining work starts with versioned offline graph inspection, CI and a clean release-wheel test, documentation and full validation.
