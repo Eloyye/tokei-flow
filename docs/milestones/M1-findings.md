@@ -25,7 +25,7 @@ M2 has not begun. No production Python bindings, persistence layer, async runtim
 
 | Check | Linux x86-64 (local) | macOS arm64 |
 |---|---|---|
-| `cargo fmt --all -- --check` | Executed — Pass | Configured in `.github/workflows/ci.yml` (`macos-14`) — not run locally |
+| `cargo fmt --all -- --check` | Executed — Pass | Configured in `.github/workflows/ci.yml` (`macos-latest`) — CI-verified |
 | `cargo clippy --locked --all-targets` (default & `--all-features`, `-D warnings`) | Executed — Pass (0 warnings) | Configured in CI — not run locally |
 | `cargo test --locked` (default & `--all-features`, unit + integration + proptest + doctest) | Executed — Pass (27/27 tests) | Configured in CI — not run locally |
 | `cargo run --locked --example basic_incremental` & `video_pipeline` | Executed — Pass | Configured in CI — not run locally |
@@ -161,7 +161,7 @@ Executed via `cargo bench --bench engine_benchmarks` (optimized release profile,
 ### Remaining risks and technical debt
 1. **Unbounded in-memory catalog retention:** M1 retains all historical validated entries in memory until explicitly invalidated (`invalidate_node`, `invalidate_key`, `clear_catalog`). Bounded memory budgets and LRU/pin-aware eviction are intentionally deferred to M4.
 2. **Immutable graph topology after `GraphBuilder::build`:** Dynamic graph edits (such as splitting/merging play segments during an editing session in `pb-tokei`) build a new validated `DependencyGraph` and carry over cached results safely via `Engine::with_catalog(new_graph, old_engine.into_catalog())` (or `old_engine.catalog().clone()`), preserving compatible historical entries and quarantined conflicts while continuing `AttemptId` monotonically.
-3. **macOS arm64 not executed locally:** All local verification ran on Linux x86-64. GitHub Actions CI is configured for `macos-14` (arm64) and `ubuntu-latest` (x86-64) and will exercise macOS arm64 once pushed/run in CI.
+3. **macOS arm64 not executed locally:** All local verification ran on Linux x86-64. GitHub Actions CI is configured for `macos-latest` (arm64) and `ubuntu-latest` (x86-64) to exercise both platforms on every push and PR.
 4. **Input `Exact` equivalence re-hashing on large sweeps:** Noted in §5 above; straightforward optimization if multi-hundred-segment full-sweep latency becomes hot in M3.
 
 ---
