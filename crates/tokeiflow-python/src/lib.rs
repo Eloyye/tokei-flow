@@ -10,8 +10,8 @@ use pyo3::{create_exception, prelude::*};
 use serde::Serialize;
 use tokeiflow::{
     CachePolicy, ComputationDefinition, ComputationError, Engine, EvalError, EvalOptions,
-    EvaluationReport, GraphBuilder, Invocation, NodeBuilder, Parameters, PortKind, Scope,
-    SemanticVersion, ValueEnvelope,
+    EvaluationReport, GraphBuilder, GraphNode, Invocation, NodeBuilder, Parameters, PortKind,
+    Scope, SemanticVersion, ValueEnvelope,
 };
 use value::{ExternalRef, State, envelope, schema, to_python};
 
@@ -158,9 +158,6 @@ fn call(
         kwargs.set_item(port, value)?;
     }
     for (name, value) in inv.parameters().iter() {
-        if kwargs.contains(name)? {
-            return Err(PyValueError::new_err("parameter shadows an input port"));
-        }
         kwargs.set_item(name, to_python(py, value)?)?;
     }
     let function = functions
@@ -269,6 +266,20 @@ impl Builder {
             .ok_or_else(consumed)?
             .build()
             .map_err(graph_error)?;
+        // Python supplies parameters and ports in the same keyword namespace.
+        for node in graph.nodes() {
+            if let GraphNode::Computation(comp) = node {
+                for port in comp.bindings.keys() {
+                    if comp.parameters.get_envelope(port.as_str()).is_some() {
+                        return Err(graph_error(tokeiflow::GraphError::InvalidParameter {
+                            node: comp.id.clone(),
+                            key: port.to_string(),
+                            reason: "parameter shadows an input port".to_owned(),
+                        }));
+                    }
+                }
+            }
+        }
         Ok(NativeEngine {
             inner: Engine::new(graph),
             bridge: self.bridge.clone(),

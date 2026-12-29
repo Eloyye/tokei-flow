@@ -15,6 +15,7 @@ module-name = "tokeiflow._native"
 locked = true
 include = [
     { path = "fixtures/*.json", format = "sdist" },
+    { path = "python/check_wheel.py", format = "sdist" },
     { path = "python/examples/*.py", format = "sdist" },
     { path = "python/tests/*.py", format = "sdist" },
 ]

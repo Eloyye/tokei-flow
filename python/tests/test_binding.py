@@ -115,6 +115,52 @@ class Values(TestCase):
 
 
 class Registration(TestCase):
+    def test_positional_only_registration_and_parameter_validation(self):
+        graph = tf.GraphBuilder()
+        graph.register(
+            "absolute", abs, version=V1, inputs={"x": int}, positional=("x",), output=int
+        )
+        graph.add_input("a", int, -3)
+        graph.add_node("out", "absolute", {"x": "a"})
+        self.assertEqual(graph.build().evaluate("out").value, 3)
+
+        graph = tf.GraphBuilder()
+        graph.register("abs", abs, version=V1, inputs={"x": int}, output=int)
+        graph.add_input("source", int, 2)
+        graph.add_node("out", "abs", {"x": "source"}, params={"x": 42})
+        with self.assertRaises(tf.GraphError) as error:
+            graph.build()
+        self.assertIn("InvalidParameter", error.exception.details)
+
+    def test_positional_port_order_and_keyword_parameters(self):
+        graph = tf.GraphBuilder()
+
+        @graph.computation(
+            "diff", version=V1, inputs={"a": int, "b": int}, positional=("b", "a"), output=int
+        )
+        def diff(first, second, /, *, scale):
+            return (first - second) * scale
+
+        graph.add_input("left", int, 3)
+        graph.add_input("right", int, 12)
+        graph.add_node("out", "diff", {"a": "left", "b": "right"}, params={"scale": 2})
+        self.assertEqual(graph.build().evaluate("out").value, 18)
+        with self.assertRaises(ValueError):
+            tf.GraphBuilder().register(
+                "invalid", abs, inputs={"x": int}, output=int, positional=("y",), version=V1
+            )
+
+    def test_deep_cycle_is_reported_without_recursion(self):
+        graph = tf.GraphBuilder()
+        graph.register("abs", abs, version=V1, inputs={"x": int}, output=int)
+        for index in range(4096):
+            graph.add_node(str(index), "abs", {"x": str((index + 1) % 4096)})
+        with self.assertRaises(tf.GraphError) as error:
+            graph.build()
+        path = error.exception.details["CycleDetected"]["path"]
+        self.assertEqual(len(path), 4097)
+        self.assertEqual(path[0], path[-1])
+
     def test_graph_errors(self):
         for bindings, error in [
             ({"x": "out"}, "CycleDetected"),

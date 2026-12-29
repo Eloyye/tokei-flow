@@ -69,6 +69,18 @@ def _state(value: Any) -> _native.State:
     return _native.State.available(value)
 
 
+def _adapt(function: Callable[..., Any], positional: tuple[str, ...]) -> Callable[..., Any]:
+    """Pass selected ports positionally even when a builtin's signature changes."""
+    if not positional:
+        return function
+
+    def invoke(**kwargs: Any) -> Any:
+        args = [kwargs.pop(port) for port in positional]
+        return function(*args, **kwargs)
+
+    return invoke
+
+
 class GraphBuilder:
     """Declare inputs, functions and nodes, then consume the builder with build()."""
 
@@ -90,13 +102,23 @@ class GraphBuilder:
         inputs: Mapping[str, type],
         output: type,
         optional: Mapping[str, type] | None = None,
+        positional: tuple[str, ...] = (),
         cache: bool = True,
     ) -> _Function:
-        """Register a synchronous function called with ports and parameters as keywords."""
-        if not callable(function) or inspect.iscoroutinefunction(function):
+        """Pass ports and parameters by keyword, except for ports listed in positional."""
+        if (
+            not callable(function)
+            or inspect.iscoroutinefunction(function)
+            or inspect.iscoroutinefunction(type(function).__call__)
+        ):
             raise TypeError("expected a synchronous callable")
         if len(version) != 3 or any(type(n) is not int for n in version):
             raise TypeError("expected a (major, minor, patch) tuple of integers")
+        if len(set(positional)) != len(positional) or not set(positional) <= (
+            set(inputs) | set(optional or {})
+        ):
+            raise ValueError("positional must list distinct declared ports")
+        callback = _adapt(function, tuple(positional))
         self._builder.register(
             kind,
             version,
@@ -105,7 +127,7 @@ class GraphBuilder:
             _schema(output),
             cache,
         )
-        self._functions[kind] = function
+        self._functions[kind] = callback
         return function
 
     def computation(
@@ -116,6 +138,7 @@ class GraphBuilder:
         inputs: Mapping[str, type],
         output: type,
         optional: Mapping[str, type] | None = None,
+        positional: tuple[str, ...] = (),
         cache: bool = True,
     ) -> Callable[[_Function], _Function]:
         """Decorator equivalent of register. The original function stays callable."""
@@ -128,6 +151,7 @@ class GraphBuilder:
                 inputs=inputs,
                 output=output,
                 optional=optional,
+                positional=positional,
                 cache=cache,
             )
 

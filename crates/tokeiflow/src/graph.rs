@@ -664,55 +664,43 @@ fn compute_deterministic_topo_order(
     Ok((order, rank))
 }
 
-fn cycle_dfs(
-    dag: &DiGraph<NodeId, PortName>,
-    node: NodeIndex,
-    state: &mut [u8],
-    stack: &mut Vec<NodeIndex>,
-) -> Option<Vec<NodeId>> {
-    state[node.index()] = 1;
-    stack.push(node);
-
-    let mut neighbors: Vec<NodeIndex> = dag.neighbors_directed(node, Direction::Outgoing).collect();
-    neighbors.sort_by(|&a, &b| dag[a].cmp(&dag[b]));
-    neighbors.dedup();
-
-    for next in neighbors {
-        if state[next.index()] == 1 {
-            if let Some(pos) = stack.iter().position(|&x| x == next) {
-                let mut cycle: Vec<NodeId> =
-                    stack[pos..].iter().map(|&idx| dag[idx].clone()).collect();
-                cycle.push(dag[next].clone());
-                return Some(cycle);
-            }
-        } else if state[next.index()] == 0
-            && let Some(cycle) = cycle_dfs(dag, next, state, stack)
-        {
-            return Some(cycle);
-        }
-    }
-
-    stack.pop();
-    state[node.index()] = 2;
-    None
-}
-
-/// Extract a deterministic directed cycle path `v0 -> v1 -> ... -> v0` from a cyclic graph.
+/// Traverse in lexical order without putting graph depth on the caller's thread stack.
+/// This also handles malformed graphs supplied through the Python boundary.
 fn find_deterministic_cycle_path(dag: &DiGraph<NodeId, PortName>) -> Vec<NodeId> {
     let mut state = vec![0u8; dag.node_count()];
-    let mut stack: Vec<NodeIndex> = Vec::new();
-
-    let mut all_nodes: Vec<NodeIndex> = dag.node_indices().collect();
+    let mut path = Vec::new();
+    let mut all_nodes: Vec<_> = dag.node_indices().collect();
     all_nodes.sort_by(|&a, &b| dag[a].cmp(&dag[b]));
 
     for start in all_nodes {
-        if state[start.index()] == 0
-            && let Some(cycle) = cycle_dfs(dag, start, &mut state, &mut stack)
-        {
-            return cycle;
+        if state[start.index()] != 0 {
+            continue;
+        }
+        let mut pending = vec![(start, false)];
+        while let Some((node, exiting)) = pending.pop() {
+            if exiting {
+                path.pop();
+                state[node.index()] = 2;
+            } else if state[node.index()] == 1 {
+                let mut cycle: Vec<NodeId> = path
+                    .iter()
+                    .skip_while(|&&id| id != node)
+                    .map(|&id: &NodeIndex| dag[id].clone())
+                    .collect();
+                cycle.push(dag[node].clone());
+                return cycle;
+            } else if state[node.index()] == 0 {
+                state[node.index()] = 1;
+                path.push(node);
+                pending.push((node, true));
+                let mut neighbors: Vec<_> =
+                    dag.neighbors_directed(node, Direction::Outgoing).collect();
+                neighbors.sort_by(|&a, &b| dag[b].cmp(&dag[a]));
+                neighbors.dedup();
+                pending.extend(neighbors.into_iter().map(|next| (next, false)));
+            }
         }
     }
-
     Vec::new()
 }
 

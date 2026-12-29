@@ -9,6 +9,8 @@ publish.workspace = true
 [[bin]]
 name = "tokeiflow"
 path = "src/main.rs"
+# The core library owns the tokeiflow rustdoc path. Document the inspector library.
+doc = false
 
 [dependencies]
 serde.workspace = true
