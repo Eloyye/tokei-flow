@@ -100,9 +100,11 @@ pub use computation::{
 };
 pub use coordinator::{
     ActualInputRef, CleanVerification, Coordinator, CoordinatorEvent, DesiredInput, EventKind,
-    Freshness, NextEventFuture, ProvisionalInfo, ProvisionalReason, RequestHandle, RequestOptions,
-    StrictReadStatus, Subscription, TargetSnapshot, TargetSnapshotMetadata, WorkStatus,
+    Freshness, NextEventFuture, PoolInspection, PrefetchReceipt, PrefetchStatus, ProvisionalInfo,
+    ProvisionalReason, RequestHandle, RequestOptions, SchedulerInspection, StrictReadStatus,
+    Subscription, TargetSnapshot, TargetSnapshotMetadata, TransientScope, WorkStatus,
 };
+pub use decision::PrefetchAuthDecision;
 pub use engine::{Engine, TargetProvenance, exact_dependency_evidence};
 pub use error::{
     ComputationError, CoordinatorError, EvalError, FloatIssue, GraphError, IdentityError,
@@ -123,13 +125,14 @@ pub use graph::{
 };
 pub use id::{
     ArtifactId, AttemptId, ComputationKey, ComputationKind, ContentDigest, Digest,
-    EquivalenceDigest, Generation, NodeId, PlanId, PortName, RequestId, Revision, Selection,
-    SemanticVersion, SessionEpoch, SubscriptionId, TargetId, WorkspaceId,
+    EquivalenceDigest, Generation, NodeId, PlanId, PoolId, PortName, PrefetchId, RequestId,
+    Revision, Selection, SemanticVersion, SessionEpoch, SubscriptionId, TargetId, TransientScopeId,
+    WorkspaceId,
 };
 pub use input::{FailureInfo, InputSnapshot, InputState, InputStateKind, UnavailabilityReason};
 pub use policy::{
-    CoordinatorConfig, ExecutionPolicy, NodePolicy, PreviewPolicy, PreviewRule, ReadMode,
-    RetryPolicy, SupersessionPolicy,
+    CoordinatorConfig, ExecutionPolicy, NodePolicy, PoolConfig, PreviewPolicy, PreviewRule,
+    Priority, ReadMode, RetryPolicy, SupersessionPolicy,
 };
 pub use preview::{PreviewCacheInspection, PreviewEntrySummary};
 pub use value::{

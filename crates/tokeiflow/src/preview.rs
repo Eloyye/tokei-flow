@@ -94,6 +94,42 @@ impl PreviewCache {
         self.access_tick
     }
 
+    /// Read-only compatibility lookup without mutating recency order.
+    pub(crate) fn peek_compatible(
+        &self,
+        provisional_key: &ComputationKey,
+        comp: &ComputationNode,
+        def: &ComputationDefinition,
+        actual_deps: &BTreeMap<PortName, DependencyEvidence>,
+    ) -> Option<PreviewEntry> {
+        let entry = self.entries.get(provisional_key)?;
+        if Self::is_compatible(entry, comp, def, actual_deps) {
+            Some(entry.clone())
+        } else {
+            None
+        }
+    }
+
+    fn is_compatible(
+        entry: &PreviewEntry,
+        comp: &ComputationNode,
+        def: &ComputationDefinition,
+        actual_deps: &BTreeMap<PortName, DependencyEvidence>,
+    ) -> bool {
+        entry.workspace == comp.workspace
+            && entry.computation_kind == comp.computation
+            && entry.computation_version == def.version()
+            && entry.scope == comp.scope
+            && entry.value.schema() == def.output_schema()
+            && entry.equivalence_contract == def.equivalence().descriptor()
+            && entry.dependencies.len() == actual_deps.len()
+            && entry.dependencies.iter().all(|(port, recorded)| {
+                actual_deps
+                    .get(port)
+                    .is_some_and(|cur| recorded.effective_matches(cur))
+            })
+    }
+
     /// Look up a compatible provisional entry, verifying workspace, kind, version,
     /// scope, output schema, equivalence contract, and all actual dependency bindings.
     pub(crate) fn lookup_compatible(
@@ -105,19 +141,7 @@ impl PreviewCache {
     ) -> Option<PreviewEntry> {
         let tick = self.next_tick();
         let entry = self.entries.get_mut(provisional_key)?;
-        let compatible = entry.workspace == comp.workspace
-            && entry.computation_kind == comp.computation
-            && entry.computation_version == def.version()
-            && entry.scope == comp.scope
-            && entry.value.schema() == def.output_schema()
-            && entry.equivalence_contract == def.equivalence().descriptor()
-            && entry.dependencies.len() == actual_deps.len()
-            && entry.dependencies.iter().all(|(port, recorded)| {
-                actual_deps
-                    .get(port)
-                    .is_some_and(|cur| recorded.effective_matches(cur))
-            });
-        if !compatible {
+        if !Self::is_compatible(entry, comp, def, actual_deps) {
             return None;
         }
         entry.last_access_tick = tick;

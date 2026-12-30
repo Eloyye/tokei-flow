@@ -3,13 +3,14 @@
 
 use std::collections::BTreeMap;
 
+use crate::decision::PrefetchAuthDecision;
 use crate::explain::{BlockReason, ForceMode, PrunedEdge, ReuseSource};
 use crate::id::{
-    ArtifactId, AttemptId, ComputationKey, EquivalenceDigest, Generation, NodeId, PortName,
-    Revision, SessionEpoch, TargetId,
+    ArtifactId, AttemptId, ComputationKey, EquivalenceDigest, Generation, NodeId, PoolId, PortName,
+    Revision, SessionEpoch, TargetId, TransientScopeId,
 };
 use crate::input::FailureInfo;
-use crate::policy::ReadMode;
+use crate::policy::{Priority, ReadMode};
 use crate::value::{FlowValue, ValueEnvelope};
 
 /// Result freshness classification, strictly independent of [`WorkStatus`] (RFC 0001 §5).
@@ -19,8 +20,8 @@ pub enum Freshness {
     /// Every reachable input and dependency matches the current authoritative snapshot.
     Current,
     /// Marked provisional preview computed using compatible prior evidence for one or more
-    /// pending/failed inputs alongside current values for all other inputs. Never eligible
-    /// for strict exports.
+    /// pending/failed inputs alongside current values for all other inputs, or evaluated
+    /// under an uncommitted transient preview scope. Never eligible for strict exports.
     Provisional,
     /// No current result (and no eligible provisional preview for this read mode) is available.
     Unavailable,
@@ -82,7 +83,7 @@ pub enum StrictReadStatus {
     Idle,
 }
 
-/// Why a provisional preview substituted prior validated evidence for an input port.
+/// Why a provisional preview substituted prior validated evidence or transient inputs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum ProvisionalReason {
@@ -92,6 +93,8 @@ pub enum ProvisionalReason {
     UpstreamRunning,
     /// Upstream input or computation failed; preview coexists alongside the visible failure.
     UpstreamFailed,
+    /// Evaluated under an uncommitted transient preview scope override (M6, Q37, A17).
+    TransientOverride,
 }
 
 /// Actual input identity actually consumed when producing a provisional preview (RFC 0001 §2).
@@ -104,7 +107,7 @@ pub struct ActualInputRef {
     pub upstream: Option<NodeId>,
     /// Exact artifact identity actually used (`None` if intentionally absent).
     pub artifact_id: Option<ArtifactId>,
-    /// True if this port used older compatible evidence instead of the desired current state.
+    /// True if this port used older compatible evidence or a transient override instead of committed current state.
     pub is_provisional: bool,
     /// Snapshot revision when this value was last validated.
     pub source_revision: Option<Revision>,
@@ -174,6 +177,9 @@ pub struct TargetSnapshotMetadata {
     pub attempt_id: Option<AttemptId>,
     /// Structured provisional provenance when `freshness == Freshness::Provisional`.
     pub provisional: Option<ProvisionalInfo>,
+    /// Transient preview scope identifier if evaluated under uncommitted overrides (M6).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub transient_scope: Option<TransientScopeId>,
     /// Underlying failure (remains visible even when a provisional preview is served).
     pub failure: Option<FailureInfo>,
     /// Structured blocking reasons when blocked.
@@ -204,8 +210,8 @@ pub struct TargetSnapshot {
     pub generation: Generation,
     /// Input snapshot revision reflected by this snapshot.
     pub snapshot_revision: Revision,
-    /// Immutable output value (`Some` for `Current`, or `Provisional` in `Preview` mode;
-    /// always `None` in `Strict` mode when not `Current`).
+    /// Immutable output value (`Some` for `Current`, or `Provisional` in `Preview`/transient mode;
+    /// always `None` in `Strict` committed mode when not `Current`).
     pub value: Option<ValueEnvelope>,
     /// Exact artifact identity of `value`, if present.
     pub artifact_id: Option<ArtifactId>,
@@ -217,6 +223,8 @@ pub struct TargetSnapshot {
     pub attempt_id: Option<AttemptId>,
     /// Structured provisional metadata when `freshness == Freshness::Provisional`.
     pub provisional: Option<ProvisionalInfo>,
+    /// Transient preview scope identifier if evaluated under uncommitted overrides (M6).
+    pub transient_scope: Option<TransientScopeId>,
     /// Visible failure information (coexists with `Provisional` previews when allowed).
     pub failure: Option<FailureInfo>,
     /// Structured blocking reasons, if blocked.
@@ -240,6 +248,11 @@ impl TargetSnapshot {
         matches!(self.freshness, Freshness::Provisional)
     }
 
+    /// Returns `true` when this snapshot came from an uncommitted transient preview scope.
+    pub const fn is_transient(&self) -> bool {
+        self.transient_scope.is_some()
+    }
+
     /// Downcast the snapshot's [`ValueEnvelope`] to a typed Rust [`FlowValue`], if present.
     pub fn value_as<T: FlowValue>(&self) -> Option<&T> {
         self.value.as_ref()?.downcast_ref::<T>()
@@ -260,6 +273,7 @@ impl TargetSnapshot {
             computation_key: self.computation_key,
             attempt_id: self.attempt_id,
             provisional: self.provisional.clone(),
+            transient_scope: self.transient_scope,
             failure: self.failure.clone(),
             block_reasons: self.block_reasons.clone(),
             reused: self.reused,
@@ -382,6 +396,9 @@ pub struct RequestOptions {
     pub force: ForceMode,
     /// Explicitly authorize triggering `ExecutionPolicy::Manual` targets on this request.
     pub trigger_manual: bool,
+    /// Optional per-request demand scheduling [`Priority`] override (M6, Q40).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub priority: Option<Priority>,
 }
 
 impl RequestOptions {
@@ -391,6 +408,7 @@ impl RequestOptions {
             mode: ReadMode::Strict,
             force: ForceMode::None,
             trigger_manual: false,
+            priority: None,
         }
     }
 
@@ -400,6 +418,7 @@ impl RequestOptions {
             mode: ReadMode::Preview,
             force: ForceMode::None,
             trigger_manual: false,
+            priority: None,
         }
     }
 
@@ -414,6 +433,94 @@ impl RequestOptions {
         self.trigger_manual = allow;
         self
     }
+
+    /// Override the demand scheduling [`Priority`] for this request (M6, Q40).
+    pub const fn priority(mut self, priority: Priority) -> Self {
+        self.priority = Some(priority);
+        self
+    }
+}
+
+/// Lifecycle status of a bounded speculative prefetch submission (M6, Q41, A17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PrefetchStatus {
+    /// Admitted as low-priority speculative work (queued or running).
+    Admitted,
+    /// Coalesced onto an already-active compatible attempt.
+    Coalesced,
+    /// Target already has a validated cached result; zero work started.
+    AlreadyCached,
+    /// Promoted to real demand after an interactive consumer requested the same work.
+    Promoted,
+    /// Completed and retained validated evidence in the in-memory catalog.
+    Completed,
+    /// Cancelled, superseded, or evicted before completing.
+    Cancelled,
+    /// Not admitted due to explicit authorization policy, missing inputs, or speculative budget bounds.
+    Skipped(PrefetchAuthDecision),
+}
+
+impl PrefetchStatus {
+    /// True if this prefetch has reached a terminal state and no speculative work remains.
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::AlreadyCached
+                | Self::Promoted
+                | Self::Completed
+                | Self::Cancelled
+                | Self::Skipped(_)
+        )
+    }
+}
+
+/// Structured inspection snapshot of one named execution pool (M6, Q43).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PoolInspection {
+    /// Pool identifier.
+    pub pool: PoolId,
+    /// Configured maximum concurrent executions in this pool.
+    pub max_concurrency: usize,
+    /// Configured maximum queued executions in this pool.
+    pub max_queue_size: usize,
+    /// Configured maximum concurrent speculative prefetch executions in this pool.
+    pub max_speculative_concurrency: usize,
+    /// Configured starvation-prevention aging interval (`0` = disabled).
+    pub fairness_aging_steps: u64,
+    /// Currently running executions in this pool (including speculative).
+    pub running: usize,
+    /// Currently queued executions in this pool (including speculative).
+    pub queued: usize,
+    /// Currently running purely speculative executions in this pool.
+    pub speculative_running: usize,
+    /// Currently queued purely speculative executions in this pool.
+    pub speculative_queued: usize,
+    /// Cumulative executions dispatched from this pool.
+    pub total_dispatched: u64,
+    /// Cumulative queued speculative executions evicted to admit real demand.
+    pub speculative_evicted: u64,
+}
+
+/// Structured inspection snapshot of the M6 interactive scheduler state (omits raw payloads).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SchedulerInspection {
+    /// Per-pool utilization, bounds, and fairness counters in deterministic pool order.
+    pub pools: Vec<PoolInspection>,
+    /// Global cap on concurrent speculative prefetch executions.
+    pub max_speculative_in_flight: usize,
+    /// Global cap on queued speculative prefetch jobs.
+    pub max_speculative_queued: usize,
+    /// Current global running purely speculative executions.
+    pub speculative_in_flight: usize,
+    /// Current global queued purely speculative executions.
+    pub speculative_queued: usize,
+    /// Number of currently open transient preview scopes.
+    pub active_transient_scopes: usize,
+    /// Active dynamic per-target priority overrides.
+    pub dynamic_priorities: BTreeMap<NodeId, Priority>,
 }
 
 /// Outcome of verifying a target against an independent clean-run evaluation

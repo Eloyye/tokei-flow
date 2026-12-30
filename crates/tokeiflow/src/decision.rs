@@ -8,6 +8,7 @@
 //! exact production decision logic.
 
 use crate::computation::PortKind;
+use crate::policy::Priority;
 
 /// Condensed availability outcome of a single port's upstream dependency.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -565,6 +566,313 @@ pub const fn evaluate_retention_authority(input: RetentionCheckInput) -> Retenti
     }
 }
 
+/// Summary of one queued attempt candidate inside a pool ready queue (M6, Q40, Q41, Q43).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueueCandidate {
+    /// True if this queued attempt is purely speculative prefetch (no real demand attached).
+    pub is_speculative: bool,
+    /// Current effective demand priority (ignored when `is_speculative == true`).
+    pub priority: Priority,
+    /// Strictly unique monotonic enqueue sequence ticket (smaller = enqueued earlier).
+    pub enqueue_seq: u64,
+    /// Number of dispatches in this pool since this attempt entered the queue.
+    pub waited_dispatches: u64,
+}
+
+/// Pool-level scheduling state for selecting the next queued job (M6, Q40, Q41, Q43).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolSchedulingState {
+    /// Number of dispatches before a waiting demand job ages up one priority rank (`0` disables aging).
+    pub aging_quantum: u64,
+    /// Whether admitting another speculative attempt is permitted under pool and global caps.
+    pub speculative_slot_available: bool,
+}
+
+/// Compute the aged effective priority rank for a non-speculative demand job.
+///
+/// With `aging_quantum > 0`, waiting `3 * aging_quantum` dispatches lifts even
+/// `Priority::Background` (rank 0) to at least `Priority::Critical` (rank 3),
+/// guaranteeing bounded wait and zero starvation for demand work.
+pub const fn effective_demand_rank(
+    priority: Priority,
+    waited_dispatches: u64,
+    aging_quantum: u64,
+) -> u64 {
+    let base = priority.rank() as u64;
+    let max_rank = Priority::Critical.rank() as u64;
+    let boost = match waited_dispatches.checked_div(aging_quantum) {
+        Some(q) => q,
+        None => 0,
+    };
+    let aged = base.saturating_add(boost);
+    if aged > max_rank { max_rank } else { aged }
+}
+
+/// Select the index of the next queued attempt to dispatch from a pool ready queue.
+///
+/// Key invariants (verified by Kani):
+/// - Any non-speculative demand job STRICTLY dominates every speculative prefetch job.
+/// - Among demand jobs, higher `effective_demand_rank` wins; ties break by oldest `enqueue_seq` (FIFO).
+/// - With `aging_quantum > 0`, no demand job can starve indefinitely under higher-priority bursts.
+/// - Speculative jobs are selected ONLY when zero demand jobs are waiting AND `speculative_slot_available`
+///   is true, in FIFO `enqueue_seq` order.
+pub fn select_next_queued_index(
+    candidates: &[QueueCandidate],
+    state: PoolSchedulingState,
+) -> Option<usize> {
+    let mut best_demand: Option<(usize, u64, u64)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        if c.is_speculative {
+            continue;
+        }
+        let rank = effective_demand_rank(c.priority, c.waited_dispatches, state.aging_quantum);
+        let better = match best_demand {
+            None => true,
+            Some((_, best_rank, best_seq)) => {
+                rank > best_rank || (rank == best_rank && c.enqueue_seq < best_seq)
+            }
+        };
+        if better {
+            best_demand = Some((idx, rank, c.enqueue_seq));
+        }
+    }
+    if let Some((idx, _, _)) = best_demand {
+        return Some(idx);
+    }
+
+    if !state.speculative_slot_available {
+        return None;
+    }
+
+    let mut best_spec: Option<(usize, u64)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        if !c.is_speculative {
+            continue;
+        }
+        let better = match best_spec {
+            None => true,
+            Some((_, best_seq)) => c.enqueue_seq < best_seq,
+        };
+        if better {
+            best_spec = Some((idx, c.enqueue_seq));
+        }
+    }
+    best_spec.map(|(idx, _)| idx)
+}
+
+/// Select a purely speculative queued job to evict when real interactive demand arrives
+/// at a saturated pool queue (choosing the newest/furthest speculative entry by `enqueue_seq`).
+///
+/// Key invariant (verified by Kani): NEVER selects a non-speculative demand job.
+pub fn select_speculative_eviction_index(candidates: &[QueueCandidate]) -> Option<usize> {
+    let mut victim: Option<(usize, u64)> = None;
+    for (idx, c) in candidates.iter().enumerate() {
+        if !c.is_speculative {
+            continue;
+        }
+        let worse = match victim {
+            None => true,
+            Some((_, victim_seq)) => c.enqueue_seq > victim_seq,
+        };
+        if worse {
+            victim = Some((idx, c.enqueue_seq));
+        }
+    }
+    victim.map(|(idx, _)| idx)
+}
+
+/// Inputs to the pure M6 speculative prefetch authorization predicate (Q41, A17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PrefetchAuthInput {
+    /// Whether the target node explicitly opted in via `NodePolicy::allow_speculative`.
+    pub allow_speculative: bool,
+    /// Whether the target node uses `ExecutionPolicy::Manual` (which blocks silent prefetch).
+    pub is_manual_policy: bool,
+    /// Whether the node's cache policy retains results in memory (`InMemory` or `Combined`).
+    pub memory_cache_enabled: bool,
+    /// Whether the node's pool and global config allow speculative execution (`max_speculative > 0`).
+    pub pool_speculative_allowed: bool,
+    /// Whether all required inputs and upstream values are currently ready.
+    pub inputs_ready: bool,
+    /// Whether the computation key is quarantined due to deterministic conflict.
+    pub is_conflicted: bool,
+    /// Whether the computation key currently has a latched failure.
+    pub has_latched_failure: bool,
+    /// Whether a validated compatible result is already cached.
+    pub already_cached: bool,
+    /// Whether an active compatible attempt is already queued or running.
+    pub already_in_flight: bool,
+    /// Whether global and pool speculative queue budgets have room.
+    pub speculative_budget_available: bool,
+}
+
+/// Authorization verdict for a bounded speculative prefetch request (M6, Q41, A17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PrefetchAuthDecision {
+    /// Admit a new low-priority speculative execution attempt.
+    Admit,
+    /// Validated result is already cached; zero work required.
+    AlreadyCached,
+    /// Compatible attempt is already queued or running; coalesce without starting duplicate work.
+    CoalesceInFlight,
+    /// Denied because the node did not explicitly opt into speculative prefetch.
+    DeniedNotAuthorized,
+    /// Denied because `ExecutionPolicy::Manual` forbids silent speculative execution.
+    DeniedManualPolicy,
+    /// Denied because the node does not retain results in memory (avoids wasted work and disk writes).
+    DeniedNotMemoryCached,
+    /// Denied because the target pool or coordinator disallows speculative work.
+    DeniedPoolDisallowed,
+    /// Denied because the computation key is quarantined due to conflict.
+    DeniedConflicted,
+    /// Denied because the computation has a latched failure.
+    DeniedLatchedFailure,
+    /// Denied because required inputs or upstream nodes are not ready.
+    DeniedNotReady,
+    /// Dropped because speculative concurrency/queue bounds are full.
+    DroppedBudget,
+}
+
+/// Decide whether a speculative prefetch request is authorized to admit new work.
+///
+/// Key invariants (verified by Kani):
+/// - `Admit` is returned if and only if the node explicitly opted in (`allow_speculative`),
+///   is NOT `Manual`, has memory caching enabled, its pool allows speculative work, inputs are
+///   ready, there is no conflict or latched failure, no cached or in-flight result exists,
+///   and speculative queue budget is available.
+/// - Manual policies, unauthorized nodes, uncached/persistent-only nodes, and conflicted keys
+///   NEVER return `Admit`.
+pub const fn evaluate_prefetch_authorization(input: PrefetchAuthInput) -> PrefetchAuthDecision {
+    if input.is_conflicted {
+        return PrefetchAuthDecision::DeniedConflicted;
+    }
+    if !input.inputs_ready {
+        return PrefetchAuthDecision::DeniedNotReady;
+    }
+    if input.already_cached {
+        return PrefetchAuthDecision::AlreadyCached;
+    }
+    if input.already_in_flight {
+        return PrefetchAuthDecision::CoalesceInFlight;
+    }
+    if input.is_manual_policy {
+        return PrefetchAuthDecision::DeniedManualPolicy;
+    }
+    if !input.allow_speculative {
+        return PrefetchAuthDecision::DeniedNotAuthorized;
+    }
+    if !input.memory_cache_enabled {
+        return PrefetchAuthDecision::DeniedNotMemoryCached;
+    }
+    if input.has_latched_failure {
+        return PrefetchAuthDecision::DeniedLatchedFailure;
+    }
+    if !input.pool_speculative_allowed {
+        return PrefetchAuthDecision::DeniedPoolDisallowed;
+    }
+    if !input.speculative_budget_available {
+        return PrefetchAuthDecision::DroppedBudget;
+    }
+    PrefetchAuthDecision::Admit
+}
+
+/// Inputs to the pure M6 storage-isolation retention predicate (Q37, Q41, Roadmap M6).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct M6RetentionInput {
+    /// Whether the output passed schema and equivalence validation.
+    pub output_valid: bool,
+    /// Whether the attempt was explicitly cancelled.
+    pub is_cancelled: bool,
+    /// Whether retention is permitted (active or `CompleteForReuse` supersession).
+    pub retention_permitted: bool,
+    /// Whether this attempt ran inside an uncommitted transient preview scope.
+    pub is_transient: bool,
+    /// Whether this attempt computed a stale-upstream provisional preview.
+    pub is_provisional: bool,
+    /// Whether this attempt remained purely speculative (never promoted to real demand).
+    pub is_speculative: bool,
+    /// Whether the node's cache policy enables the in-memory tier (`InMemory` or `Combined`).
+    pub memory_cache_enabled: bool,
+    /// Whether the node's cache policy enables the persistent durable tier (`Persistent` or `Combined`).
+    pub persistent_cache_enabled: bool,
+}
+
+/// Storage destination permitted for a completed attempt (M6, Q37, Q41).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum M6RetentionDecision {
+    /// Retain in both the validated in-memory catalog and durable persistent storage.
+    RetainMemoryAndPersistent,
+    /// Retain in durable persistent storage only (committed `CachePolicy::Persistent`).
+    RetainPersistentOnly,
+    /// Retain in the validated in-memory catalog only (never writes to durable storage).
+    RetainMemoryCatalogOnly,
+    /// Retain ONLY in the separate bounded LRU preview cache (never catalog or durable storage).
+    RetainPreviewCacheOnly,
+    /// Discard without retaining anywhere.
+    Discard,
+}
+
+impl M6RetentionDecision {
+    /// True if this decision permits writing to durable persistent storage.
+    pub const fn writes_persistent_storage(self) -> bool {
+        matches!(
+            self,
+            Self::RetainMemoryAndPersistent | Self::RetainPersistentOnly
+        )
+    }
+
+    /// True if this decision permits writing to the authoritative catalog.
+    pub const fn writes_authoritative_catalog(self) -> bool {
+        matches!(
+            self,
+            Self::RetainMemoryAndPersistent
+                | Self::RetainPersistentOnly
+                | Self::RetainMemoryCatalogOnly
+        )
+    }
+}
+
+/// Decide where a completed attempt's validated artifact may be retained across memory,
+/// durable persistent storage, and the bounded preview cache.
+///
+/// Key invariants (verified by Kani):
+/// - Cancelled, invalid, or unpermitted outputs ALWAYS return `Discard`.
+/// - Transient edit outputs (`is_transient == true`) NEVER write to the authoritative
+///   catalog and NEVER write to persistent storage.
+/// - Provisional preview outputs (`is_provisional == true`) NEVER write to the authoritative
+///   catalog and NEVER write to persistent storage.
+/// - Purely speculative prefetch outputs (`is_speculative == true`) NEVER write to
+///   persistent storage (memory-only catalog when memory caching is enabled).
+pub const fn evaluate_m6_retention(input: M6RetentionInput) -> M6RetentionDecision {
+    if !input.output_valid || input.is_cancelled || !input.retention_permitted {
+        return M6RetentionDecision::Discard;
+    }
+    if input.is_transient {
+        if input.memory_cache_enabled || input.persistent_cache_enabled {
+            return M6RetentionDecision::RetainPreviewCacheOnly;
+        }
+        return M6RetentionDecision::Discard;
+    }
+    if input.is_provisional {
+        return M6RetentionDecision::RetainPreviewCacheOnly;
+    }
+    if input.is_speculative {
+        if input.memory_cache_enabled {
+            return M6RetentionDecision::RetainMemoryCatalogOnly;
+        }
+        return M6RetentionDecision::Discard;
+    }
+    match (input.memory_cache_enabled, input.persistent_cache_enabled) {
+        (true, true) => M6RetentionDecision::RetainMemoryAndPersistent,
+        (false, true) => M6RetentionDecision::RetainPersistentOnly,
+        (true, false) => M6RetentionDecision::RetainMemoryCatalogOnly,
+        (false, false) => M6RetentionDecision::Discard,
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -894,6 +1202,168 @@ mod kani_proofs {
         kani::cover!(decision == RetentionDecision::RetainInPreviewCache);
         kani::cover!(decision == RetentionDecision::Discard);
     }
+
+    fn any_priority() -> Priority {
+        match kani::any::<u8>() % 4 {
+            0 => Priority::Background,
+            1 => Priority::Normal,
+            2 => Priority::High,
+            _ => Priority::Critical,
+        }
+    }
+
+    fn any_queue_candidate(seq: u64) -> QueueCandidate {
+        QueueCandidate {
+            is_speculative: kani::any(),
+            priority: any_priority(),
+            enqueue_seq: seq,
+            waited_dispatches: u64::from(kani::any::<u8>()),
+        }
+    }
+
+    /// Proof 10 (M6): Real demand strictly dominates speculative prefetch,
+    /// speculative capacity gates speculative selection, eviction NEVER touches demand,
+    /// and aging guarantees bounded wait against freshly arrived Critical work.
+    #[kani::proof]
+    fn prove_m6_queue_selection_fairness_and_dominance() {
+        let c0 = any_queue_candidate(1);
+        let c1 = any_queue_candidate(2);
+        let c2 = any_queue_candidate(3);
+        let candidates = [c0, c1, c2];
+        let aging = u64::from(kani::any::<u8>() % 8);
+        let spec_slot: bool = kani::any();
+        let state = PoolSchedulingState {
+            aging_quantum: aging,
+            speculative_slot_available: spec_slot,
+        };
+
+        let chosen = select_next_queued_index(&candidates, state);
+        let any_demand = candidates.iter().any(|c| !c.is_speculative);
+        if any_demand {
+            assert!(chosen.is_some());
+            if let Some(idx) = chosen {
+                assert!(!candidates[idx].is_speculative);
+            }
+        } else if !spec_slot {
+            assert!(chosen.is_none());
+        } else {
+            // All 3 are speculative; smallest enqueue_seq (index 0) must win.
+            assert_eq!(chosen, Some(0));
+        }
+
+        if let Some(evict_idx) = select_speculative_eviction_index(&candidates) {
+            assert!(candidates[evict_idx].is_speculative);
+        } else {
+            assert!(candidates.iter().all(|c| !c.is_speculative));
+        }
+
+        // Bounded-wait starvation proof: an older Background job that has waited
+        // `3 * aging_quantum` dispatches MUST beat any newer Critical job regardless
+        // of how long that newer Critical job has waited (fresh or co-enqueued burst).
+        let quantum: u64 = u64::from((kani::any::<u8>() % 16) + 1);
+        let crit_waited: u64 = u64::from(kani::any::<u16>());
+        let old_bg = QueueCandidate {
+            is_speculative: false,
+            priority: Priority::Background,
+            enqueue_seq: 10,
+            waited_dispatches: 3 * quantum,
+        };
+        let new_crit = QueueCandidate {
+            is_speculative: false,
+            priority: Priority::Critical,
+            enqueue_seq: 11,
+            waited_dispatches: crit_waited,
+        };
+        let fair_pick = select_next_queued_index(
+            &[new_crit, old_bg],
+            PoolSchedulingState {
+                aging_quantum: quantum,
+                speculative_slot_available: true,
+            },
+        );
+        assert_eq!(fair_pick, Some(1));
+    }
+
+    /// Proof 11 (M6): Speculative prefetch NEVER admits Manual, unauthorized,
+    /// non-memory-cached, conflicted, failed, unready, or over-budget work.
+    #[kani::proof]
+    fn prove_m6_prefetch_authorization_soundness() {
+        let input = PrefetchAuthInput {
+            allow_speculative: kani::any(),
+            is_manual_policy: kani::any(),
+            memory_cache_enabled: kani::any(),
+            pool_speculative_allowed: kani::any(),
+            inputs_ready: kani::any(),
+            is_conflicted: kani::any(),
+            has_latched_failure: kani::any(),
+            already_cached: kani::any(),
+            already_in_flight: kani::any(),
+            speculative_budget_available: kani::any(),
+        };
+        let decision = evaluate_prefetch_authorization(input);
+        let expected_admit = input.allow_speculative
+            && !input.is_manual_policy
+            && input.memory_cache_enabled
+            && input.pool_speculative_allowed
+            && input.inputs_ready
+            && !input.is_conflicted
+            && !input.has_latched_failure
+            && !input.already_cached
+            && !input.already_in_flight
+            && input.speculative_budget_available;
+
+        assert_eq!(decision == PrefetchAuthDecision::Admit, expected_admit);
+        if input.is_manual_policy || !input.allow_speculative || !input.memory_cache_enabled {
+            assert_ne!(decision, PrefetchAuthDecision::Admit);
+        }
+        kani::cover!(decision == PrefetchAuthDecision::Admit);
+        kani::cover!(decision == PrefetchAuthDecision::AlreadyCached);
+        kani::cover!(decision == PrefetchAuthDecision::DeniedManualPolicy);
+    }
+
+    /// Proof 12 (M6): Transient edits and provisional previews NEVER write to the
+    /// authoritative catalog or persistent storage; purely speculative prefetch
+    /// NEVER writes to persistent storage.
+    #[kani::proof]
+    fn prove_m6_retention_storage_isolation() {
+        let input = M6RetentionInput {
+            output_valid: kani::any(),
+            is_cancelled: kani::any(),
+            retention_permitted: kani::any(),
+            is_transient: kani::any(),
+            is_provisional: kani::any(),
+            is_speculative: kani::any(),
+            memory_cache_enabled: kani::any(),
+            persistent_cache_enabled: kani::any(),
+        };
+        let decision = evaluate_m6_retention(input);
+
+        if !input.output_valid || input.is_cancelled || !input.retention_permitted {
+            assert_eq!(decision, M6RetentionDecision::Discard);
+        }
+        if input.is_transient || input.is_provisional {
+            assert!(!decision.writes_authoritative_catalog());
+            assert!(!decision.writes_persistent_storage());
+        }
+        if input.is_speculative {
+            assert!(!decision.writes_persistent_storage());
+        }
+        if decision.writes_persistent_storage() {
+            assert!(
+                input.output_valid
+                    && !input.is_cancelled
+                    && input.retention_permitted
+                    && !input.is_transient
+                    && !input.is_provisional
+                    && !input.is_speculative
+                    && input.persistent_cache_enabled
+            );
+        }
+        kani::cover!(decision == M6RetentionDecision::RetainMemoryAndPersistent);
+        kani::cover!(decision == M6RetentionDecision::RetainMemoryCatalogOnly);
+        kani::cover!(decision == M6RetentionDecision::RetainPreviewCacheOnly);
+        kani::cover!(decision == M6RetentionDecision::Discard);
+    }
 }
 
 #[cfg(test)]
@@ -1148,5 +1618,172 @@ mod tests {
         }
         assert_eq!(catalog_count, 1);
         assert_eq!(preview_count, 2);
+    }
+
+    #[test]
+    fn exhaustive_m6_prefetch_and_retention_truth_tables() {
+        // Prefetch authorization: all 2^10 = 1024 states.
+        let mut admit_count = 0usize;
+        for mask in 0u16..(1u16 << 10) {
+            let b = |i: u16| (mask & (1 << i)) != 0;
+            let input = PrefetchAuthInput {
+                allow_speculative: b(0),
+                is_manual_policy: b(1),
+                memory_cache_enabled: b(2),
+                pool_speculative_allowed: b(3),
+                inputs_ready: b(4),
+                is_conflicted: b(5),
+                has_latched_failure: b(6),
+                already_cached: b(7),
+                already_in_flight: b(8),
+                speculative_budget_available: b(9),
+            };
+            let decision = evaluate_prefetch_authorization(input);
+            let expected_admit = input.allow_speculative
+                && !input.is_manual_policy
+                && input.memory_cache_enabled
+                && input.pool_speculative_allowed
+                && input.inputs_ready
+                && !input.is_conflicted
+                && !input.has_latched_failure
+                && !input.already_cached
+                && !input.already_in_flight
+                && input.speculative_budget_available;
+            assert_eq!(decision == PrefetchAuthDecision::Admit, expected_admit);
+            if input.is_manual_policy
+                || !input.allow_speculative
+                || !input.memory_cache_enabled
+                || input.is_conflicted
+            {
+                assert_ne!(decision, PrefetchAuthDecision::Admit);
+            }
+            if decision == PrefetchAuthDecision::Admit {
+                admit_count += 1;
+            }
+        }
+        assert_eq!(admit_count, 1);
+
+        // M6 retention isolation: all 2^8 = 256 states.
+        let mut persistent_writes = 0usize;
+        let mut transient_preview_writes = 0usize;
+        let mut spec_memory_writes = 0usize;
+        for mask in 0u16..(1u16 << 8) {
+            let b = |i: u16| (mask & (1 << i)) != 0;
+            let input = M6RetentionInput {
+                output_valid: b(0),
+                is_cancelled: b(1),
+                retention_permitted: b(2),
+                is_transient: b(3),
+                is_provisional: b(4),
+                is_speculative: b(5),
+                memory_cache_enabled: b(6),
+                persistent_cache_enabled: b(7),
+            };
+            let decision = evaluate_m6_retention(input);
+            if !input.output_valid || input.is_cancelled || !input.retention_permitted {
+                assert_eq!(decision, M6RetentionDecision::Discard);
+            }
+            if input.is_transient || input.is_provisional {
+                assert!(!decision.writes_authoritative_catalog());
+                assert!(!decision.writes_persistent_storage());
+            }
+            if input.is_speculative {
+                assert!(!decision.writes_persistent_storage());
+            }
+            if decision.writes_persistent_storage() {
+                persistent_writes += 1;
+            }
+            if input.is_transient && decision == M6RetentionDecision::RetainPreviewCacheOnly {
+                transient_preview_writes += 1;
+            }
+            if input.is_speculative
+                && !input.is_transient
+                && !input.is_provisional
+                && decision == M6RetentionDecision::RetainMemoryCatalogOnly
+            {
+                spec_memory_writes += 1;
+            }
+        }
+        assert_eq!(persistent_writes, 2); // PersistentOnly and MemoryAndPersistent
+        assert!(transient_preview_writes > 0);
+        assert_eq!(spec_memory_writes, 2); // InMemory and Combined -> memory-only when speculative
+    }
+
+    #[test]
+    fn m6_queue_selection_fairness_and_eviction() {
+        let state = PoolSchedulingState {
+            aging_quantum: 2,
+            speculative_slot_available: true,
+        };
+        let queue = [
+            QueueCandidate {
+                is_speculative: true,
+                priority: Priority::Critical, // ignored for speculative
+                enqueue_seq: 1,
+                waited_dispatches: 100,
+            },
+            QueueCandidate {
+                is_speculative: false,
+                priority: Priority::Background,
+                enqueue_seq: 2,
+                waited_dispatches: 0,
+            },
+            QueueCandidate {
+                is_speculative: false,
+                priority: Priority::High,
+                enqueue_seq: 3,
+                waited_dispatches: 0,
+            },
+        ];
+        // Fresh High beats fresh Background and long-waiting Speculative.
+        assert_eq!(select_next_queued_index(&queue, state), Some(2));
+        // Eviction only ever picks speculative entries.
+        assert_eq!(select_speculative_eviction_index(&queue), Some(0));
+
+        // After 6 dispatches (3 * quantum), Background (rank 0 + 3 = 3) beats fresh Critical (rank 3, seq 4).
+        let aged = [
+            QueueCandidate {
+                is_speculative: false,
+                priority: Priority::Background,
+                enqueue_seq: 2,
+                waited_dispatches: 6,
+            },
+            QueueCandidate {
+                is_speculative: false,
+                priority: Priority::Critical,
+                enqueue_seq: 4,
+                waited_dispatches: 0,
+            },
+        ];
+        assert_eq!(select_next_queued_index(&aged, state), Some(0));
+        assert_eq!(select_speculative_eviction_index(&aged), None);
+
+        // Speculative-only queue respects speculative_slot_available and FIFO order.
+        let spec_only = [
+            QueueCandidate {
+                is_speculative: true,
+                priority: Priority::Background,
+                enqueue_seq: 20,
+                waited_dispatches: 0,
+            },
+            QueueCandidate {
+                is_speculative: true,
+                priority: Priority::Background,
+                enqueue_seq: 10,
+                waited_dispatches: 0,
+            },
+        ];
+        assert_eq!(
+            select_next_queued_index(
+                &spec_only,
+                PoolSchedulingState {
+                    aging_quantum: 2,
+                    speculative_slot_available: false,
+                }
+            ),
+            None
+        );
+        assert_eq!(select_next_queued_index(&spec_only, state), Some(1));
+        assert_eq!(select_speculative_eviction_index(&spec_only), Some(0));
     }
 }

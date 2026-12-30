@@ -2,7 +2,7 @@
 
 [Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md) · [Verification strategy](verification/strategy.md)
 
-**The first usable MVP ends at M3.** M0–M4 are merged. [M5 temporal planning](milestones/M5-temporal.md) is available to opt-in adapters. Production partial inference and M6–M8 remain conditional on host evidence.
+**The first usable MVP ends at M3.** M0–M5 are merged. [M6 advanced interactive scheduling](milestones/M6-scheduling.md) is implemented with opt-in pools, priorities, transient preview scopes, and bounded speculative prefetch. Production partial inference and M7–M8 remain conditional on host evidence.
 
 | Milestone | Deliverable | Status | Prerequisite |
 |---|---|---|---|
@@ -12,7 +12,7 @@
 | M3 | Interactive manager and two-stage trial | Merged ([M3 guide](milestones/M3-interactive.md) · [M3 findings](milestones/M3-findings.md)) | M2 conformance, opt-in host integration |
 | M4 | Durable, pluggable result storage | Implemented ([M4 guide and findings](milestones/M4-persistence.md)) | Evidence of value across restarts |
 | M5 | Temporal coverage and worker-aware reuse | Implemented, synthetic profiles only ([M5 guide](milestones/M5-temporal.md)) | Measured opportunity and trustworthy input contracts |
-| M6 | Advanced interactive scheduling | Conditional | Measured responsiveness or capacity problem |
+| M6 | Advanced interactive scheduling | Implemented, opt-in ([M6 guide and findings](milestones/M6-scheduling.md)) | Measured responsiveness or capacity problem |
 | M7 | External execution adapters | Conditional | Confirmed need, sole journal owner, recovery and approval contracts |
 | M8 | Inspection, snapshots and wider adoption | Conditional | Demonstrated use and maintenance capacity for each addition |
 
@@ -88,6 +88,8 @@ Implement the [temporal contract](architecture/temporal-computation.md) using fi
 Introduce configurable pools, dynamic priorities, transient preview scopes and bounded speculative prefetch as evidence warrants. Maintain fairness and prevent temporary edits from filling persistent storage. Stress rapid scrubbing and navigation away from predicted work.
 
 **Keep** improvements that reduce time to useful feedback without starvation or excessive memory. **Drop** policies that cost more than they save. Throttling and custom scheduling remain undecided.
+
+**Outcome.** Delivered across [`crates/tokeiflow`](../crates/tokeiflow/src/coordinator/scheduling.rs), [`crates/tokeiflow-python`](../crates/tokeiflow-python/src/coordinator.rs), [`python/tokeiflow`](../python/tokeiflow/__init__.py), [`fixtures/scheduling-v1.json`](../fixtures/scheduling-v1.json), [`crates/tokeiflow/examples/scheduling_trial.rs`](../crates/tokeiflow/examples/scheduling_trial.rs), and [`crates/tokeiflow/benches/scheduling_benchmarks.rs`](../crates/tokeiflow/benches/scheduling_benchmarks.rs). See the [M6 scheduling guide and findings](milestones/M6-scheduling.md#verification-and-adoption) for measured pool isolation, starvation bounds, bounded transient preview memory, zero persistent storage writes, and speculative prefetch trade-offs. Keep speculative prefetch opt-in per target pending host hit-rate measurements.
 
 ## M7 · External coordination
 

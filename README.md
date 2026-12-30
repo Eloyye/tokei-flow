@@ -2,7 +2,7 @@
 
 TokeiFlow is an embeddable, incremental and interactive computation engine in Rust with synchronous and `asyncio`-compatible Python bindings designed for interactive video analysis applications. When an operator edits inputs, TokeiFlow determines which derived results remain valid, recomputes only the necessary dependency closure on demand or via concurrent host workers, coalesces compatible requests, guards publication with session epochs and generations, serves opt-in provisional previews without contaminating strict exports, prunes propagation on equivalent intermediate outputs, recovers compatible historical results after undo, and explains every decision in structured form.
 
-**M5 opt-in temporal planning implemented · RFC 0001 revision 0.2**
+**M6 advanced interactive scheduling implemented · RFC 0001 revision 0.2**
 
 ## Python quick start
 
@@ -17,7 +17,7 @@ python -I python/examples/two_stage_trial.py
 python -I python/examples/basic_incremental.py --export | tokeiflow inspect - --target C
 ```
 
-`basic_incremental.py` demonstrates M2 synchronous incremental evaluation (25 → 29 → 25 with zero executions on undo), while `two_stage_trial.py` demonstrates the M3 interactive `Coordinator` across ball flights and automatic events (shared provisional previews, bounce isolation, strict export isolation, clean verification, and historical undo). See the [M3 interactive guide](docs/milestones/M3-interactive.md) and [M2 Python guide](docs/milestones/M2-python.md) for full Rust/Python API details.
+`basic_incremental.py` demonstrates M2 synchronous incremental evaluation (25 → 29 → 25 with zero executions on undo), while `two_stage_trial.py` demonstrates the M3 interactive `Coordinator` across ball flights and automatic events (shared provisional previews, bounce isolation, strict export isolation, clean verification, and historical undo). See the [M3 interactive guide](docs/milestones/M3-interactive.md), [M6 scheduling guide](docs/milestones/M6-scheduling.md), and [M2 Python guide](docs/milestones/M2-python.md) for full Rust/Python API details.
 
 ## Rust core
 
@@ -31,8 +31,9 @@ The standalone Rust core crate lives in [`crates/tokeiflow`](crates/tokeiflow/Ca
 - **Authoritative interactive coordinator (M3)** (`Coordinator`, `ExecutionAdapter`, `RequestHandle`, `Subscription`, `PreviewCache`): concurrent host workers, reactive subscriptions, `std::future::Future` support, bounded work sharing/coalescing, cooperative cancellation and `CompleteForReuse` supersession, session-epoch + generation publication authority, separate bounded provisional preview cache with strict read isolation, bounded auto-retry and explicit retry coalescing, all five execution policies (`Immediate`, `OnDemand`, `Manual`, `LatestOnly`, `Debounced`), and non-mutating clean verification (`verify_clean`).
 - **[Durable result storage (M4)](docs/milestones/M4-persistence.md)** supports per-computation persistent and combined caching, an application adapter, a local file store, validated restart reuse, budgets, pins, leases, inspection and recovery. Enable the Rust `storage` feature or use the Python wheel. Memory caching remains the default.
 - **[Temporal planning (M5)](docs/milestones/M5-temporal.md)** separates frame coverage from executable work. A host-registered profile controls reuse. The Rust and Python APIs validate manifests, resolve conflicts, recheck proposals and assemble ordered results. Existing graphs and model policies stay unchanged.
+- **[Advanced interactive scheduling (M6)](docs/milestones/M6-scheduling.md)** adds configurable named execution pools (`PoolConfig`, `PoolId`), 4-level dynamic priorities with upstream priority inheritance and starvation-free dispatch aging (`Priority`, `set_target_priority`), isolated transient preview scopes (`TransientScope` with explicit `commit`/`discard` and zero persistent storage writes), and opt-in bounded speculative prefetch (`prefetch`, `set_prefetch_window`, `PrefetchReceipt`) that strictly yields to real demand and never writes to durable storage while purely speculative.
 
-Production partial inference and later capabilities (M6–M8) remain conditional on demonstrated host need.
+Production partial inference and later capabilities (M7–M8) remain conditional on demonstrated host need.
 
 ## Rust quick start
 
@@ -44,7 +45,9 @@ cargo run --locked --example basic_incremental
 cargo run --locked --example video_pipeline
 cargo run --locked --example interactive_trial
 cargo run --locked --release --example temporal_trial
+cargo run --locked --release --example scheduling_trial
 cargo bench --locked --bench temporal_benchmarks
+cargo bench --locked --bench scheduling_benchmarks
 cargo bench --locked --bench engine_benchmarks
 cargo bench --locked --bench coordinator_benchmarks
 ```
@@ -53,6 +56,7 @@ cargo bench --locked --bench coordinator_benchmarks
 
 | To understand… | Read |
 |---|---|
+| Named pools, dynamic priorities, transient preview scopes, and bounded prefetch | [M6 scheduling guide](docs/milestones/M6-scheduling.md) |
 | Sampling, verified manifests, worker capabilities and synthetic measurements | [M5 temporal guide](docs/milestones/M5-temporal.md) |
 | Durable caching, the host adapter, recovery and restart evidence | [M4 persistence](docs/milestones/M4-persistence.md) |
 | M3 interactive coordinator, previews, Rust/Python async API, and two-stage trial | [M3 interactive guide](docs/milestones/M3-interactive.md) |

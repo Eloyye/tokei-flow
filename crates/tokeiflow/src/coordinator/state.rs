@@ -11,12 +11,12 @@ use crate::catalog::{Catalog, CatalogEntry, CatalogSlot, DependencyEvidence, Evi
 use crate::clock::Clock;
 use crate::computation::{CachePolicy, ComputationDefinition, PortKind, ResolvedPortValue, Scope};
 use crate::decision::{
-    AggregateReadiness, EdgePropagation, EdgePropagationInput, PortReadiness, PortUpstreamOutcome,
-    PreviewEligibility, PreviewEligibilityInput, PublicationCheckInput, PublicationDecision,
-    RetentionCheckInput, RetentionDecision, RetryCheckInput, RetryDecision, ReuseCheckOutcome,
-    aggregate_node_readiness, evaluate_cache_reuse, evaluate_edge_propagation,
-    evaluate_port_readiness, evaluate_preview_eligibility, evaluate_publication_authority,
-    evaluate_retention_authority, evaluate_retry_eligibility,
+    AggregateReadiness, EdgePropagation, EdgePropagationInput, M6RetentionDecision,
+    M6RetentionInput, PortReadiness, PortUpstreamOutcome, PreviewEligibility,
+    PreviewEligibilityInput, PublicationCheckInput, PublicationDecision, RetryCheckInput,
+    RetryDecision, ReuseCheckOutcome, aggregate_node_readiness, evaluate_cache_reuse,
+    evaluate_edge_propagation, evaluate_m6_retention, evaluate_port_readiness,
+    evaluate_preview_eligibility, evaluate_publication_authority, evaluate_retry_eligibility,
 };
 use crate::engine::{
     Engine, NodeBinding, build_reuse_check_input, computation_error_to_failure,
@@ -31,13 +31,13 @@ use crate::executor::{
 use crate::explain::{BlockReason, ForceMode, PrunedEdge, ReuseSource};
 use crate::graph::{ComputationNode, DependencyGraph, GraphNode, PortBinding};
 use crate::id::{
-    ArtifactId, AttemptId, ComputationKey, EquivalenceDigest, Generation, NodeId, PortName,
-    RequestId, Revision, SessionEpoch, SubscriptionId, WorkspaceId,
+    ArtifactId, AttemptId, ComputationKey, EquivalenceDigest, Generation, NodeId, PoolId, PortName,
+    PrefetchId, RequestId, Revision, SessionEpoch, SubscriptionId, TransientScopeId, WorkspaceId,
 };
 use crate::input::{FailureInfo, InputState, UnavailabilityReason};
 use crate::policy::{
-    CoordinatorConfig, ExecutionPolicy, NodePolicy, PreviewPolicy, PreviewRule, ReadMode,
-    SupersessionPolicy,
+    CoordinatorConfig, ExecutionPolicy, NodePolicy, PoolConfig, PreviewPolicy, PreviewRule,
+    Priority, ReadMode, SupersessionPolicy,
 };
 use crate::preview::{PreviewCache, PreviewEntry};
 use crate::value::{
@@ -45,8 +45,8 @@ use crate::value::{
 };
 
 use super::types::{
-    ActualInputRef, CoordinatorEvent, DesiredInput, EventKind, Freshness, ProvisionalInfo,
-    ProvisionalReason, StrictReadStatus, TargetSnapshot, WorkStatus,
+    ActualInputRef, CoordinatorEvent, DesiredInput, EventKind, Freshness, PrefetchStatus,
+    ProvisionalInfo, ProvisionalReason, StrictReadStatus, TargetSnapshot, WorkStatus,
 };
 
 #[derive(Clone, Debug)]
@@ -123,11 +123,23 @@ impl Default for TargetRuntime {
 pub(super) enum AttemptKind {
     Strict { needs_repair: bool },
     Provisional,
+    Transient { scope_id: TransientScopeId },
 }
 
 impl AttemptKind {
     pub(super) const fn is_provisional(self) -> bool {
-        matches!(self, Self::Provisional)
+        matches!(self, Self::Provisional | Self::Transient { .. })
+    }
+
+    pub(super) const fn is_transient(self) -> bool {
+        matches!(self, Self::Transient { .. })
+    }
+
+    pub(super) const fn transient_scope(self) -> Option<TransientScopeId> {
+        match self {
+            Self::Transient { scope_id } => Some(scope_id),
+            Self::Strict { .. } | Self::Provisional => None,
+        }
     }
 
     pub(super) const fn needs_repair(self) -> bool {
@@ -162,6 +174,7 @@ pub(super) enum AttemptLifecycle {
 pub(super) enum ConsumerRef {
     Request(RequestId),
     Subscription(SubscriptionId),
+    Speculative(PrefetchId),
 }
 
 #[derive(Debug)]
@@ -169,10 +182,12 @@ pub(super) struct ActiveAttempt {
     pub(super) attempt_id: AttemptId,
     pub(super) node_id: NodeId,
     pub(super) workspace: WorkspaceId,
+    pub(super) pool: PoolId,
     pub(super) computation_key: ComputationKey,
     pub(super) origin_epoch: SessionEpoch,
     pub(super) origin_generation: Generation,
     pub(super) kind: AttemptKind,
+    pub(super) is_speculative: bool,
     pub(super) authority: AttemptAuthority,
     pub(super) supersession: SupersessionPolicy,
     pub(super) dependencies: BTreeMap<PortName, DependencyEvidence>,
@@ -188,6 +203,8 @@ pub(super) struct ActiveAttempt {
 
 pub(super) struct QueuedJob {
     pub(super) attempt_id: AttemptId,
+    pub(super) enqueue_seq: u64,
+    pub(super) enqueued_at_dispatch: u64,
     pub(super) job: ExecutionJob,
 }
 
@@ -195,7 +212,74 @@ impl fmt::Debug for QueuedJob {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("QueuedJob")
             .field("attempt_id", &self.attempt_id)
+            .field("enqueue_seq", &self.enqueue_seq)
             .finish_non_exhaustive()
+    }
+}
+
+pub(super) struct PoolRuntime {
+    pub(super) config: PoolConfig,
+    pub(super) ready_queue: Vec<QueuedJob>,
+    pub(super) running_count: usize,
+    pub(super) speculative_running_count: usize,
+    pub(super) dispatch_seq: u64,
+    pub(super) speculative_evicted: u64,
+}
+
+impl PoolRuntime {
+    pub(super) fn new(config: PoolConfig) -> Self {
+        Self {
+            config,
+            ready_queue: Vec::new(),
+            running_count: 0,
+            speculative_running_count: 0,
+            dispatch_seq: 0,
+            speculative_evicted: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ActivePrefetch {
+    pub(super) id: PrefetchId,
+    pub(super) target: NodeId,
+    pub(super) status: PrefetchStatus,
+    pub(super) attempt_id: Option<AttemptId>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct PublishedTransient {
+    pub(super) generation: Generation,
+    pub(super) provisional_key: ComputationKey,
+    pub(super) attempt_id: AttemptId,
+    pub(super) artifact_id: ArtifactId,
+    pub(super) equivalence_digest: EquivalenceDigest,
+    pub(super) equivalence_contract: EquivalenceContractDescriptor,
+    pub(super) value: ValueEnvelope,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct TransientScopeState {
+    pub(super) id: TransientScopeId,
+    pub(super) overrides: BTreeMap<NodeId, InputState<ValueEnvelope>>,
+    pub(super) revision: Revision,
+    pub(super) generation: Generation,
+    pub(super) last_results: BTreeMap<NodeId, PublishedTransient>,
+    pub(super) latest_only_pending: BTreeSet<NodeId>,
+    pub(super) closed: bool,
+}
+
+impl TransientScopeState {
+    pub(super) fn new(id: TransientScopeId, base_revision: Revision) -> Self {
+        Self {
+            id,
+            overrides: BTreeMap::new(),
+            revision: base_revision,
+            generation: Generation(1),
+            last_results: BTreeMap::new(),
+            latest_only_pending: BTreeSet::new(),
+            closed: false,
+        }
     }
 }
 
@@ -277,6 +361,8 @@ pub(super) struct ActiveRequest {
     pub(super) generation: Generation,
     pub(super) force: ForceMode,
     pub(super) trigger_manual: bool,
+    pub(super) priority: Option<Priority>,
+    pub(super) transient_scope: Option<TransientScopeId>,
     pub(super) slot: Arc<RequestSlot>,
 }
 
@@ -402,11 +488,13 @@ pub(super) struct ActiveSubscription {
     pub(super) id: SubscriptionId,
     pub(super) target: NodeId,
     pub(super) mode: ReadMode,
+    pub(super) priority: Option<Priority>,
     pub(super) inbox: Arc<SubscriptionInbox>,
 }
 
 pub(super) enum OutboundAction {
     Submit {
+        pool: PoolId,
         attempt_id: AttemptId,
         job: Box<ExecutionJob>,
     },
@@ -449,19 +537,28 @@ pub(super) struct CoordinatorState {
     pub(super) latched_failures: BTreeMap<(NodeId, ComputationKey), LatchedFailure>,
     pub(super) attempts: BTreeMap<AttemptId, ActiveAttempt>,
     pub(super) in_flight_by_key: BTreeMap<(WorkspaceId, ComputationKey, bool), AttemptId>,
-    pub(super) ready_queue: VecDeque<QueuedJob>,
-    pub(super) running_count: usize,
+    pub(super) pools: BTreeMap<PoolId, PoolRuntime>,
+    pub(super) next_enqueue_seq: u64,
+    pub(super) speculative_running_count: usize,
+    pub(super) speculative_queued_count: usize,
+    pub(super) target_priorities: BTreeMap<NodeId, Priority>,
+    pub(super) transient_scopes: BTreeMap<TransientScopeId, TransientScopeState>,
+    pub(super) next_transient_scope_id: u64,
+    pub(super) prefetches: BTreeMap<PrefetchId, ActivePrefetch>,
+    pub(super) next_prefetch_id: u64,
     pub(super) requests: BTreeMap<RequestId, ActiveRequest>,
     pub(super) subscriptions: BTreeMap<SubscriptionId, ActiveSubscription>,
     pub(super) next_request_id: u64,
     pub(super) next_subscription_id: u64,
     pub(super) next_event_seq: u64,
+    pub(super) defer_pool_pump: bool,
     pub(super) shutdown: bool,
 }
 
 pub(super) struct CoordinatorInner {
     pub(super) state: Mutex<CoordinatorState>,
     pub(super) executor: Arc<dyn ExecutionAdapter>,
+    pub(super) pool_executors: BTreeMap<PoolId, Arc<dyn ExecutionAdapter>>,
     pub(super) clock: Arc<dyn Clock>,
     pub(super) timer_ctrl: Arc<(Mutex<TimerControl>, Condvar)>,
     pub(super) timer_thread: Mutex<Option<JoinHandle<()>>>,
@@ -471,6 +568,7 @@ impl fmt::Debug for CoordinatorInner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CoordinatorInner")
             .field("executor", &self.executor)
+            .field("pool_executors", &self.pool_executors.len())
             .field("clock", &self.clock)
             .finish_non_exhaustive()
     }
@@ -483,6 +581,30 @@ impl Drop for CoordinatorInner {
 }
 
 impl CoordinatorInner {
+    pub(super) fn executor_for(&self, pool: &PoolId) -> &Arc<dyn ExecutionAdapter> {
+        self.pool_executors.get(pool).unwrap_or(&self.executor)
+    }
+
+    pub(super) fn shutdown_executors(&self) {
+        let mut seen: Vec<&Arc<dyn ExecutionAdapter>> = Vec::new();
+        for exec in std::iter::once(&self.executor).chain(self.pool_executors.values()) {
+            if !seen.iter().any(|existing| Arc::ptr_eq(existing, exec)) {
+                seen.push(exec);
+                exec.shutdown();
+            }
+        }
+    }
+
+    pub(super) fn detach_shutdown_executors(&self) {
+        let mut seen: Vec<&Arc<dyn ExecutionAdapter>> = Vec::new();
+        for exec in std::iter::once(&self.executor).chain(self.pool_executors.values()) {
+            if !seen.iter().any(|existing| Arc::ptr_eq(existing, exec)) {
+                seen.push(exec);
+                exec.detach_shutdown();
+            }
+        }
+    }
+
     pub(super) fn stop_timer_thread(&self) {
         {
             let (lock, cv) = &*self.timer_ctrl;
@@ -567,14 +689,18 @@ impl CoordinatorInner {
                 OutboundAction::PushEvent { inbox, event } => inbox.push(*event),
                 OutboundAction::CloseInbox(inbox) => inbox.close(),
                 OutboundAction::NotifyTimer => notify_timer = true,
-                OutboundAction::Submit { attempt_id, job } => {
+                OutboundAction::Submit {
+                    pool,
+                    attempt_id,
+                    job,
+                } => {
                     let weak = Arc::downgrade(self);
                     let sink = CompletionSink::new(attempt_id, move |outcome| {
                         if let Some(inner) = weak.upgrade() {
                             inner.on_attempt_complete(attempt_id, outcome);
                         }
                     });
-                    if let Err(msg) = self.executor.submit(*job, sink) {
+                    if let Err(msg) = self.executor_for(&pool).submit(*job, sink) {
                         self.on_attempt_complete(
                             attempt_id,
                             ExecutionOutcome::Failed(ComputationError::execution_failed(
@@ -753,12 +879,12 @@ pub(super) enum WalkNode {
     },
 }
 
-static EMPTY_BLOCKED: WalkNode = WalkNode::Blocked {
+pub(super) static EMPTY_BLOCKED: WalkNode = WalkNode::Blocked {
     reasons: Vec::new(),
 };
 
 impl WalkNode {
-    fn as_port_outcome(&self) -> PortUpstreamOutcome {
+    pub(super) fn as_port_outcome(&self) -> PortUpstreamOutcome {
         match self {
             Self::Available(_) => PortUpstreamOutcome::Available,
             Self::IntentionallyAbsent => PortUpstreamOutcome::IntentionallyAbsent,
@@ -793,13 +919,13 @@ pub(super) enum PreviewEnsureOutcome {
     NotApplicable,
 }
 
-struct PortWalkSummary {
-    readiness: AggregateReadiness,
-    block_reasons: Vec<BlockReason>,
-    dependencies: BTreeMap<PortName, DependencyEvidence>,
-    invocation_inputs: BTreeMap<PortName, ResolvedPortValue>,
-    pruned_edges: Vec<PrunedEdge>,
-    running_upstream_attempts: Vec<AttemptId>,
+pub(super) struct PortWalkSummary {
+    pub(super) readiness: AggregateReadiness,
+    pub(super) block_reasons: Vec<BlockReason>,
+    pub(super) dependencies: BTreeMap<PortName, DependencyEvidence>,
+    pub(super) invocation_inputs: BTreeMap<PortName, ResolvedPortValue>,
+    pub(super) pruned_edges: Vec<PrunedEdge>,
+    pub(super) running_upstream_attempts: Vec<AttemptId>,
 }
 
 // ============================================================================
@@ -848,6 +974,11 @@ impl CoordinatorState {
         }
 
         let preview_cap = config.max_preview_entries;
+        let pools = config
+            .resolved_pools()
+            .into_iter()
+            .map(|(id, cfg)| (id, PoolRuntime::new(cfg)))
+            .collect();
         Ok(Self {
             engine,
             config,
@@ -857,13 +988,21 @@ impl CoordinatorState {
             latched_failures: BTreeMap::new(),
             attempts: BTreeMap::new(),
             in_flight_by_key: BTreeMap::new(),
-            ready_queue: VecDeque::new(),
-            running_count: 0,
+            pools,
+            next_enqueue_seq: 0,
+            speculative_running_count: 0,
+            speculative_queued_count: 0,
+            target_priorities: BTreeMap::new(),
+            transient_scopes: BTreeMap::new(),
+            next_transient_scope_id: 0,
+            prefetches: BTreeMap::new(),
+            next_prefetch_id: 0,
             requests: BTreeMap::new(),
             subscriptions: BTreeMap::new(),
             next_request_id: 0,
             next_subscription_id: 0,
             next_event_seq: 0,
+            defer_pool_pump: false,
             shutdown: false,
         })
     }
@@ -891,7 +1030,7 @@ impl CoordinatorState {
             .min()
     }
 
-    fn emit_to_subscribers(
+    pub(super) fn emit_to_subscribers(
         &mut self,
         node: &NodeId,
         generation: Generation,
@@ -901,7 +1040,7 @@ impl CoordinatorState {
         self.emit_to_mode_subscribers(node, None, generation, kind, actions);
     }
 
-    fn emit_to_mode_subscribers(
+    pub(super) fn emit_to_mode_subscribers(
         &mut self,
         node: &NodeId,
         mode_filter: Option<ReadMode>,
@@ -942,7 +1081,11 @@ impl CoordinatorState {
     }
 
     fn has_active_demand(&self, node: &NodeId) -> bool {
-        self.has_active_subscribers(node) || self.requests.values().any(|r| &r.target == node)
+        self.has_active_subscribers(node)
+            || self
+                .requests
+                .values()
+                .any(|r| &r.target == node && r.transient_scope.is_none())
     }
 
     pub(super) fn update_input_locked(
@@ -990,13 +1133,14 @@ impl CoordinatorState {
         for affected_node in &affected {
             self.advance_target_generation(affected_node, actions);
         }
+        self.invalidate_open_transient_scopes_for_committed_edit(node_id, &affected, actions);
         for affected_node in &affected {
             self.reconcile_subscribed_after_edit(affected_node, now, inner, actions);
         }
         Ok(rev)
     }
 
-    fn reconcile_subscribed_after_edit(
+    pub(super) fn reconcile_subscribed_after_edit(
         &mut self,
         affected_node: &NodeId,
         now: Duration,
@@ -1014,6 +1158,7 @@ impl CoordinatorState {
                 let has_running = self.attempts.values().any(|a| {
                     &a.node_id == affected_node
                         && !a.kind.is_provisional()
+                        && !a.is_speculative
                         && a.lifecycle == AttemptLifecycle::Running
                 });
                 if has_running {
@@ -1065,10 +1210,15 @@ impl CoordinatorState {
             self.supersede_attempt(attempt_id, old_gen, new_gen, actions);
         }
 
+        // Purely speculative work for an invalidated node is cancelled cooperatively immediately.
+        let _ = self.cancel_speculative_for_target_locked(node, actions);
+
         let superseded_reqs: Vec<RequestId> = self
             .requests
             .values()
-            .filter(|req| &req.target == node && req.generation < new_gen)
+            .filter(|req| {
+                &req.target == node && req.transient_scope.is_none() && req.generation < new_gen
+            })
             .map(|req| req.id)
             .collect();
         for req_id in superseded_reqs {
@@ -1103,10 +1253,15 @@ impl CoordinatorState {
         if self.in_flight_by_key.get(&key_tuple) == Some(&attempt_id) {
             self.in_flight_by_key.remove(&key_tuple);
         }
-        let policy = att.supersession;
+        let policy = if att.is_speculative || att.kind.is_transient() {
+            SupersessionPolicy::CancelCooperative
+        } else {
+            att.supersession
+        };
         let node_id = att.node_id.clone();
         let token = att.cancellation.clone();
         let is_provisional = att.kind.is_provisional();
+        let is_speculative = att.is_speculative;
 
         let retained_for_reuse = match policy {
             SupersessionPolicy::CancelCooperative => {
@@ -1123,21 +1278,52 @@ impl CoordinatorState {
             }
         };
 
-        self.emit_to_subscribers(
-            &node_id,
-            new_generation,
-            EventKind::WorkSuperseded {
-                attempt_id,
-                old_generation,
+        if !is_speculative && !is_provisional {
+            self.emit_to_subscribers(
+                &node_id,
                 new_generation,
-                retained_for_reuse,
-            },
-            actions,
-        );
+                EventKind::WorkSuperseded {
+                    attempt_id,
+                    old_generation,
+                    new_generation,
+                    retained_for_reuse,
+                },
+                actions,
+            );
+        } else if !is_speculative {
+            self.emit_to_mode_subscribers(
+                &node_id,
+                Some(ReadMode::Preview),
+                new_generation,
+                EventKind::WorkSuperseded {
+                    attempt_id,
+                    old_generation,
+                    new_generation,
+                    retained_for_reuse,
+                },
+                actions,
+            );
+        }
     }
 
-    fn remove_queued_attempt(&mut self, attempt_id: AttemptId, node_id: &NodeId) {
-        self.ready_queue.retain(|q| q.attempt_id != attempt_id);
+    pub(super) fn remove_queued_attempt(&mut self, attempt_id: AttemptId, node_id: &NodeId) {
+        if let Some(att) = self.attempts.remove(&attempt_id) {
+            if let Some(pool) = self.pools.get_mut(&att.pool) {
+                pool.ready_queue.retain(|q| q.attempt_id != attempt_id);
+            }
+            if att.is_speculative {
+                self.speculative_queued_count = self.speculative_queued_count.saturating_sub(1);
+            }
+            let key_tuple = (
+                att.workspace.clone(),
+                att.computation_key,
+                att.kind.is_provisional(),
+            );
+            if self.in_flight_by_key.get(&key_tuple) == Some(&attempt_id) {
+                self.in_flight_by_key.remove(&key_tuple);
+            }
+            self.mark_prefetches_cancelled_for_attempt(attempt_id);
+        }
         if let Some(rt) = self.targets.get_mut(node_id) {
             if rt.active_strict_attempt == Some(attempt_id) {
                 rt.active_strict_attempt = None;
@@ -1146,7 +1332,6 @@ impl CoordinatorState {
                 rt.active_provisional_attempt = None;
             }
         }
-        self.attempts.remove(&attempt_id);
     }
 
     pub(super) fn detach_consumer_from_attempts(
@@ -1165,7 +1350,7 @@ impl CoordinatorState {
         }
     }
 
-    fn handle_last_consumer_left(
+    pub(super) fn handle_last_consumer_left(
         &mut self,
         attempt_id: AttemptId,
         actions: &mut Vec<OutboundAction>,
@@ -1176,11 +1361,17 @@ impl CoordinatorState {
         if att.authority != AttemptAuthority::Active {
             return;
         }
-        let policy = att.supersession;
+        let policy = if att.is_speculative || att.kind.is_transient() {
+            SupersessionPolicy::CancelCooperative
+        } else {
+            att.supersession
+        };
         let node_id = att.node_id.clone();
         let comp_key = att.computation_key;
         let generation = att.origin_generation;
         let token = att.cancellation.clone();
+        let is_speculative = att.is_speculative;
+        let is_transient = att.kind.is_transient();
         let key_tuple = (att.workspace.clone(), comp_key, att.kind.is_provisional());
         if self.in_flight_by_key.get(&key_tuple) == Some(&attempt_id) {
             self.in_flight_by_key.remove(&key_tuple);
@@ -1193,15 +1384,17 @@ impl CoordinatorState {
                     self.remove_queued_attempt(attempt_id, &node_id);
                 }
                 actions.push(OutboundAction::CancelToken(token));
-                self.emit_to_subscribers(
-                    &node_id,
-                    generation,
-                    EventKind::WorkCancelled {
-                        attempt_id,
-                        computation_key: comp_key,
-                    },
-                    actions,
-                );
+                if !is_speculative && !is_transient {
+                    self.emit_to_subscribers(
+                        &node_id,
+                        generation,
+                        EventKind::WorkCancelled {
+                            attempt_id,
+                            computation_key: comp_key,
+                        },
+                        actions,
+                    );
+                }
             }
             SupersessionPolicy::CompleteForReuse => {
                 att.authority = AttemptAuthority::Superseded;
@@ -1331,6 +1524,7 @@ impl CoordinatorState {
                 computation_key: Some(pub_prov.provisional_key),
                 attempt_id: Some(pub_prov.attempt_id),
                 provisional: Some(info),
+                transient_scope: None,
                 failure,
                 block_reasons,
                 reused: true,
@@ -1360,6 +1554,7 @@ impl CoordinatorState {
             computation_key: None,
             attempt_id,
             provisional: None,
+            transient_scope: None,
             failure,
             block_reasons,
             reused: false,
@@ -1368,7 +1563,7 @@ impl CoordinatorState {
         })
     }
 
-    fn snapshot_from_available(
+    pub(super) fn snapshot_from_available(
         &self,
         target: crate::id::TargetId,
         read_mode: ReadMode,
@@ -1390,6 +1585,7 @@ impl CoordinatorState {
             computation_key: avail.computation_key,
             attempt_id: avail.attempt_id,
             provisional: None,
+            transient_scope: None,
             failure: None,
             block_reasons: Vec::new(),
             reused: avail.reused,
@@ -1398,7 +1594,7 @@ impl CoordinatorState {
         }
     }
 
-    fn extract_non_current_status(
+    pub(super) fn extract_non_current_status(
         &self,
         node_id: &NodeId,
         node_state: &WalkNode,
@@ -1544,7 +1740,7 @@ impl CoordinatorState {
     // Strict DAG Walking & Stepping
     // ------------------------------------------------------------------------
 
-    fn walk_strict_readonly(
+    pub(super) fn walk_strict_readonly(
         &self,
         target_node: &NodeId,
         now: Duration,
@@ -1646,7 +1842,7 @@ impl CoordinatorState {
         })
     }
 
-    fn resolve_input_walk(&self, inp: &crate::graph::InputNode) -> WalkNode {
+    pub(super) fn resolve_input_walk(&self, inp: &crate::graph::InputNode) -> WalkNode {
         let state = self
             .engine
             .snapshot()
@@ -1680,7 +1876,7 @@ impl CoordinatorState {
         }
     }
 
-    fn inspect_comp_ports(
+    pub(super) fn inspect_comp_ports(
         &self,
         comp: &ComputationNode,
         def: &ComputationDefinition,
@@ -1833,7 +2029,7 @@ impl CoordinatorState {
 
     // A current publication outlives cache eviction. Only use it for a
     // read-only snapshot or to feed a dependent in the same generation.
-    fn published_value(
+    pub(super) fn published_value(
         &self,
         comp: &ComputationNode,
         def: &ComputationDefinition,
@@ -1925,6 +2121,7 @@ impl CoordinatorState {
             .get(&(comp.workspace.clone(), key, false))
             && let Some(att) = self.attempts.get(&att_id)
             && !att.authority.is_cancelled()
+            && !att.is_speculative
         {
             return WalkNode::Running {
                 attempt_id: att_id,
@@ -2142,10 +2339,10 @@ impl CoordinatorState {
             return Ok(current);
         }
 
-        // Coalesce with an active compatible in-flight attempt!
+        // Coalesce with an active compatible in-flight attempt (promoting speculative prefetch if matched)!
         if !force_this
             && let Some(walk_running) =
-                self.try_coalesce_in_flight(comp, key, consumers, requesting_target)
+                self.try_coalesce_in_flight(comp, key, consumers, requesting_target, actions)
         {
             return Ok(walk_running);
         }
@@ -2285,18 +2482,27 @@ impl CoordinatorState {
         key: ComputationKey,
         consumers: &[ConsumerRef],
         requesting_target: &NodeId,
+        actions: &mut Vec<OutboundAction>,
     ) -> Option<WalkNode> {
         let &att_id = self
             .in_flight_by_key
             .get(&(comp.workspace.clone(), key, false))?;
-        let att = self.attempts.get_mut(&att_id)?;
-        if att.authority != AttemptAuthority::Active {
+        let (is_speculative, active) = self
+            .attempts
+            .get(&att_id)
+            .map(|a| (a.is_speculative, a.authority == AttemptAuthority::Active))?;
+        if !active {
             return None;
         }
-        for c in consumers {
-            att.consumers.insert(c.clone());
+        if is_speculative {
+            self.promote_speculative_attempt(att_id, comp, consumers, requesting_target, actions);
+        } else if let Some(att) = self.attempts.get_mut(&att_id) {
+            for c in consumers {
+                att.consumers.insert(c.clone());
+            }
+            att.dependent_targets.insert(requesting_target.clone());
         }
-        att.dependent_targets.insert(requesting_target.clone());
+        let att = self.attempts.get(&att_id)?;
         let lifecycle = att.lifecycle;
         let progress = att.progress;
         let progress_message = att.progress_message.clone();
@@ -2349,6 +2555,7 @@ impl CoordinatorState {
                 .find(|a| {
                     a.node_id == comp.id
                         && !a.kind.is_provisional()
+                        && !a.is_speculative
                         && a.lifecycle == AttemptLifecycle::Running
                 })
                 .map(|a| a.attempt_id)
@@ -2383,17 +2590,52 @@ impl CoordinatorState {
         inner: &Arc<CoordinatorInner>,
         actions: &mut Vec<OutboundAction>,
     ) -> Result<AttemptId, CoordinatorError> {
-        let will_queue = self.running_count >= self.config.max_concurrency;
-        if will_queue && self.ready_queue.len() >= self.config.max_queue_size {
-            let capacity = self.config.max_queue_size;
-            let queued = self.ready_queue.len();
-            self.emit_to_subscribers(
+        self.admit_attempt_with_class(
+            comp,
+            def,
+            key,
+            kind,
+            false,
+            origin_generation,
+            dependencies,
+            invocation_inputs,
+            provisional_info,
+            prior_binding,
+            consumers,
+            requesting_target,
+            inner,
+            actions,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(super) fn admit_attempt_with_class(
+        &mut self,
+        comp: &ComputationNode,
+        def: &ComputationDefinition,
+        key: ComputationKey,
+        kind: AttemptKind,
+        is_speculative: bool,
+        origin_generation: Generation,
+        dependencies: BTreeMap<PortName, DependencyEvidence>,
+        invocation_inputs: BTreeMap<PortName, ResolvedPortValue>,
+        provisional_info: Option<ProvisionalInfo>,
+        prior_binding: Option<NodeBinding>,
+        consumers: &[ConsumerRef],
+        requesting_target: &NodeId,
+        inner: &Arc<CoordinatorInner>,
+        actions: &mut Vec<OutboundAction>,
+    ) -> Result<AttemptId, CoordinatorError> {
+        let pool_id = self.pool_id_for(&comp.id);
+        let will_queue = self.pool_will_queue(&pool_id, is_speculative);
+        if will_queue {
+            self.ensure_pool_queue_room(
+                &pool_id,
                 &comp.id,
                 origin_generation,
-                EventKind::QueueSaturated { capacity, queued },
+                is_speculative,
                 actions,
-            );
-            return Err(CoordinatorError::QueueSaturated { capacity, queued });
+            )?;
         }
 
         let attempt_id = self
@@ -2403,6 +2645,18 @@ impl CoordinatorState {
             .ok_or(CoordinatorError::Eval(EvalError::AttemptIdExhausted))?;
 
         let is_provisional = kind.is_provisional();
+        let is_transient = kind.is_transient();
+        let consumer_set = if is_speculative || is_transient {
+            consumers.iter().cloned().collect()
+        } else {
+            self.collect_attempt_consumers(&comp.id, is_provisional, consumers)
+        };
+        let priority = if is_speculative {
+            Priority::Background
+        } else {
+            self.effective_priority_for_consumers(&comp.id, &consumer_set)
+        };
+
         let token = CancellationToken::new();
         let job = ExecutionJob::new(
             attempt_id,
@@ -2414,6 +2668,10 @@ impl CoordinatorState {
             def.clone(),
             key,
             is_provisional,
+            is_transient,
+            is_speculative,
+            pool_id.clone(),
+            priority,
             token.clone(),
             inner.make_progress_reporter(attempt_id),
         );
@@ -2423,9 +2681,14 @@ impl CoordinatorState {
         } else {
             AttemptLifecycle::Running
         };
-        let consumer_set = self.collect_attempt_consumers(&comp.id, is_provisional, consumers);
         let mut dep_targets = BTreeSet::new();
         dep_targets.insert(requesting_target.clone());
+
+        let supersession = if is_speculative || is_transient {
+            SupersessionPolicy::CancelCooperative
+        } else {
+            self.policy_for(&comp.id).supersession
+        };
 
         self.attempts.insert(
             attempt_id,
@@ -2433,12 +2696,14 @@ impl CoordinatorState {
                 attempt_id,
                 node_id: comp.id.clone(),
                 workspace: comp.workspace.clone(),
+                pool: pool_id.clone(),
                 computation_key: key,
                 origin_epoch: self.config.session_epoch,
                 origin_generation,
                 kind,
+                is_speculative,
                 authority: AttemptAuthority::Active,
-                supersession: self.policy_for(&comp.id).supersession,
+                supersession,
                 dependencies,
                 provisional_info,
                 cancellation: token,
@@ -2453,7 +2718,10 @@ impl CoordinatorState {
         self.in_flight_by_key
             .insert((comp.workspace.clone(), key, is_provisional), attempt_id);
 
-        if let Some(rt) = self.targets.get_mut(&comp.id) {
+        if !is_speculative
+            && !is_transient
+            && let Some(rt) = self.targets.get_mut(&comp.id)
+        {
             if is_provisional {
                 rt.active_provisional_attempt = Some(attempt_id);
             } else {
@@ -2462,25 +2730,54 @@ impl CoordinatorState {
             }
         }
         if will_queue {
-            self.ready_queue.push_back(QueuedJob { attempt_id, job });
+            self.next_enqueue_seq = self.next_enqueue_seq.saturating_add(1);
+            let enqueue_seq = self.next_enqueue_seq;
+            if let Some(pool) = self.pools.get_mut(&pool_id) {
+                let enqueued_at_dispatch = pool.dispatch_seq;
+                pool.ready_queue.push(QueuedJob {
+                    attempt_id,
+                    enqueue_seq,
+                    enqueued_at_dispatch,
+                    job,
+                });
+            }
+            if is_speculative {
+                self.speculative_queued_count = self.speculative_queued_count.saturating_add(1);
+            }
+            if !self.defer_pool_pump {
+                self.pump_pool_queue(&pool_id, actions);
+            }
         } else {
-            self.running_count = self.running_count.saturating_add(1);
+            if let Some(pool) = self.pools.get_mut(&pool_id) {
+                pool.running_count = pool.running_count.saturating_add(1);
+                pool.dispatch_seq = pool.dispatch_seq.saturating_add(1);
+                if is_speculative {
+                    pool.speculative_running_count =
+                        pool.speculative_running_count.saturating_add(1);
+                }
+            }
+            if is_speculative {
+                self.speculative_running_count = self.speculative_running_count.saturating_add(1);
+            }
             actions.push(OutboundAction::Submit {
+                pool: pool_id,
                 attempt_id,
                 job: Box::new(job),
             });
         }
-        self.emit_to_mode_subscribers(
-            &comp.id,
-            is_provisional.then_some(ReadMode::Preview),
-            origin_generation,
-            EventKind::WorkStarted {
-                attempt_id,
-                computation_key: key,
-                is_provisional,
-            },
-            actions,
-        );
+        if !is_speculative && !is_transient {
+            self.emit_to_mode_subscribers(
+                &comp.id,
+                is_provisional.then_some(ReadMode::Preview),
+                origin_generation,
+                EventKind::WorkStarted {
+                    attempt_id,
+                    computation_key: key,
+                    is_provisional,
+                },
+                actions,
+            );
+        }
         Ok(attempt_id)
     }
 
@@ -2669,7 +2966,7 @@ impl CoordinatorState {
         true
     }
 
-    fn classify_stale_upstream(
+    pub(super) fn classify_stale_upstream(
         &self,
         up_id: &NodeId,
         up_state: &WalkNode,
@@ -2790,6 +3087,7 @@ impl CoordinatorState {
                 computation_key: Some(cached.provisional_key),
                 attempt_id: Some(cached.attempt_id),
                 provisional: Some(info),
+                transient_scope: None,
                 failure,
                 block_reasons,
                 reused: true,
@@ -2816,6 +3114,7 @@ impl CoordinatorState {
         if let Some(&att_id) = self.in_flight_by_key.get(&key_tuple)
             && let Some(att) = self.attempts.get_mut(&att_id)
             && att.authority == AttemptAuthority::Active
+            && !att.kind.is_transient()
         {
             for c in consumers {
                 att.consumers.insert(c.clone());
@@ -2859,7 +3158,16 @@ impl CoordinatorState {
         };
 
         if att.lifecycle == AttemptLifecycle::Running {
-            self.running_count = self.running_count.saturating_sub(1);
+            if let Some(pool) = self.pools.get_mut(&att.pool) {
+                pool.running_count = pool.running_count.saturating_sub(1);
+                if att.is_speculative {
+                    pool.speculative_running_count =
+                        pool.speculative_running_count.saturating_sub(1);
+                }
+            }
+            if att.is_speculative {
+                self.speculative_running_count = self.speculative_running_count.saturating_sub(1);
+            }
         }
         let key_tuple = (
             att.workspace.clone(),
@@ -2869,13 +3177,15 @@ impl CoordinatorState {
         if self.in_flight_by_key.get(&key_tuple) == Some(&attempt_id) {
             self.in_flight_by_key.remove(&key_tuple);
         }
-        let was_active_for_target = self.targets.get(&att.node_id).is_some_and(|rt| {
-            if att.kind.is_provisional() {
-                rt.active_provisional_attempt == Some(attempt_id)
-            } else {
-                rt.active_strict_attempt == Some(attempt_id)
-            }
-        });
+        let was_active_for_target = !att.is_speculative
+            && !att.kind.is_transient()
+            && self.targets.get(&att.node_id).is_some_and(|rt| {
+                if att.kind.is_provisional() {
+                    rt.active_provisional_attempt == Some(attempt_id)
+                } else {
+                    rt.active_strict_attempt == Some(attempt_id)
+                }
+            });
         if let Some(rt) = self.targets.get_mut(&att.node_id) {
             if rt.active_strict_attempt == Some(attempt_id) {
                 rt.active_strict_attempt = None;
@@ -2885,59 +3195,52 @@ impl CoordinatorState {
             }
         }
 
-        self.pump_ready_queue(actions);
         if self.shutdown {
             return;
         }
 
-        match outcome {
-            ExecutionOutcome::Cancelled => {
-                self.emit_to_subscribers(
-                    &att.node_id,
-                    att.origin_generation,
-                    EventKind::WorkCancelled {
-                        attempt_id,
-                        computation_key: att.computation_key,
-                    },
-                    actions,
-                );
-                self.resolve_requests_for_cancelled_attempt(&att, actions);
-                self.maybe_resume_latest_only(&att.node_id, now, inner, actions);
-            }
-            ExecutionOutcome::Failed(comp_err) => {
-                self.handle_attempt_failure(&att, &comp_err, now, inner, actions);
-            }
-            ExecutionOutcome::Completed(output_env) => {
-                self.handle_attempt_success(
-                    &att,
-                    was_active_for_target,
-                    &output_env,
-                    now,
-                    inner,
-                    actions,
-                );
+        let prev_defer = self.defer_pool_pump;
+        self.defer_pool_pump = true;
+
+        if att.is_speculative {
+            self.handle_speculative_complete(&att, outcome, now, inner, actions);
+        } else if let Some(scope_id) = att.kind.transient_scope() {
+            self.handle_transient_complete(&att, scope_id, outcome, now, inner, actions);
+        } else {
+            match outcome {
+                ExecutionOutcome::Cancelled => {
+                    self.emit_to_subscribers(
+                        &att.node_id,
+                        att.origin_generation,
+                        EventKind::WorkCancelled {
+                            attempt_id,
+                            computation_key: att.computation_key,
+                        },
+                        actions,
+                    );
+                    self.resolve_requests_for_cancelled_attempt(&att, actions);
+                    self.maybe_resume_latest_only(&att.node_id, now, inner, actions);
+                }
+                ExecutionOutcome::Failed(comp_err) => {
+                    self.handle_attempt_failure(&att, &comp_err, now, inner, actions);
+                }
+                ExecutionOutcome::Completed(output_env) => {
+                    self.handle_attempt_success(
+                        &att,
+                        was_active_for_target,
+                        &output_env,
+                        now,
+                        inner,
+                        actions,
+                    );
+                }
             }
         }
-    }
 
-    fn pump_ready_queue(&mut self, actions: &mut Vec<OutboundAction>) {
-        while self.running_count < self.config.max_concurrency {
-            let Some(queued) = self.ready_queue.pop_front() else {
-                break;
-            };
-            let Some(att) = self.attempts.get_mut(&queued.attempt_id) else {
-                continue;
-            };
-            if att.authority.is_cancelled() {
-                self.attempts.remove(&queued.attempt_id);
-                continue;
-            }
-            att.lifecycle = AttemptLifecycle::Running;
-            self.running_count = self.running_count.saturating_add(1);
-            actions.push(OutboundAction::Submit {
-                attempt_id: queued.attempt_id,
-                job: Box::new(queued.job),
-            });
+        self.defer_pool_pump = prev_defer;
+        if !self.defer_pool_pump && !self.shutdown {
+            self.pump_pool_queue(&att.pool, actions);
+            self.pump_all_pools(actions);
         }
     }
 
@@ -3076,7 +3379,11 @@ impl CoordinatorState {
                 .chain(
                     self.requests
                         .values()
-                        .filter(|r| &r.target == target_node && r.mode == ReadMode::Preview)
+                        .filter(|r| {
+                            &r.target == target_node
+                                && r.transient_scope.is_none()
+                                && r.mode == ReadMode::Preview
+                        })
                         .map(|r| ConsumerRef::Request(r.id)),
                 )
                 .collect();
@@ -3169,7 +3476,7 @@ impl CoordinatorState {
         let waiting_ids: Vec<RequestId> = self
             .requests
             .values()
-            .filter(|r| &r.target == node)
+            .filter(|r| &r.target == node && r.transient_scope.is_none())
             .map(|r| r.id)
             .collect();
         for req_id in waiting_ids {
@@ -3183,7 +3490,7 @@ impl CoordinatorState {
         self.maybe_resume_latest_only(node, now, inner, actions);
     }
 
-    fn retain_attempt_output(
+    pub(super) fn retain_attempt_output(
         &mut self,
         att: &ActiveAttempt,
         comp: &ComputationNode,
@@ -3195,16 +3502,32 @@ impl CoordinatorState {
         let retention_permitted = !att.authority.is_cancelled()
             && (!att.authority.is_superseded()
                 || att.supersession == SupersessionPolicy::CompleteForReuse);
-        let decision = evaluate_retention_authority(RetentionCheckInput {
+        let cache_policy = def.cache_policy();
+        let existing_conflict_check = !att.is_speculative
+            && !att.kind.is_provisional()
+            && self.engine.catalog().get(&att.computation_key).is_some();
+        let decision = evaluate_m6_retention(M6RetentionInput {
             output_valid: true,
-            cache_enabled: def.cache_policy() != CachePolicy::Disabled
-                || self.engine.catalog().get(&att.computation_key).is_some(),
-            is_provisional: att.kind.is_provisional(),
             is_cancelled: att.authority.is_cancelled(),
             retention_permitted,
+            is_transient: att.kind.is_transient(),
+            is_provisional: att.kind.is_provisional() && !att.kind.is_transient(),
+            is_speculative: att.is_speculative,
+            memory_cache_enabled: cache_policy.memory() || existing_conflict_check,
+            persistent_cache_enabled: cache_policy.persistent(),
         });
         match decision {
-            RetentionDecision::RetainInCatalog => {
+            M6RetentionDecision::RetainMemoryAndPersistent
+            | M6RetentionDecision::RetainPersistentOnly
+            | M6RetentionDecision::RetainMemoryCatalogOnly => {
+                let effective_policy = match decision {
+                    M6RetentionDecision::RetainMemoryAndPersistent => CachePolicy::Combined,
+                    M6RetentionDecision::RetainPersistentOnly => CachePolicy::Persistent,
+                    M6RetentionDecision::RetainMemoryCatalogOnly => CachePolicy::InMemory,
+                    M6RetentionDecision::RetainPreviewCacheOnly | M6RetentionDecision::Discard => {
+                        unreachable!()
+                    }
+                };
                 let entry = CatalogEntry {
                     computation_key: att.computation_key,
                     workspace: comp.workspace.clone(),
@@ -3221,7 +3544,7 @@ impl CoordinatorState {
                 match self.engine.catalog_mut().retain_result(
                     entry,
                     att.kind.needs_repair(),
-                    def.cache_policy(),
+                    effective_policy,
                 ) {
                     Ok(()) => None,
                     Err(conflict) => {
@@ -3232,7 +3555,7 @@ impl CoordinatorState {
                     }
                 }
             }
-            RetentionDecision::RetainInPreviewCache => {
+            M6RetentionDecision::RetainPreviewCacheOnly => {
                 self.previews.insert(PreviewEntry {
                     provisional_key: att.computation_key,
                     workspace: comp.workspace.clone(),
@@ -3249,7 +3572,7 @@ impl CoordinatorState {
                 });
                 None
             }
-            RetentionDecision::Discard => None,
+            M6RetentionDecision::Discard => None,
         }
     }
 
@@ -3314,6 +3637,7 @@ impl CoordinatorState {
             computation_key: Some(att.computation_key),
             attempt_id: Some(att.attempt_id),
             provisional: Some(prov_info),
+            transient_scope: None,
             failure,
             block_reasons,
             reused: false,
@@ -3401,6 +3725,7 @@ impl CoordinatorState {
             computation_key: Some(att.computation_key),
             attempt_id: Some(att.attempt_id),
             provisional: None,
+            transient_scope: None,
             failure: None,
             block_reasons: Vec::new(),
             reused: false,
@@ -3454,7 +3779,7 @@ impl CoordinatorState {
         let waiting_ids: Vec<RequestId> = self
             .requests
             .values()
-            .filter(|r| &r.target == node)
+            .filter(|r| &r.target == node && r.transient_scope.is_none())
             .map(|r| r.id)
             .collect();
         for req_id in waiting_ids {
@@ -3465,7 +3790,7 @@ impl CoordinatorState {
         self.notify_target_state_changed(node, now, actions);
     }
 
-    fn current_desired_key_for_node(
+    pub(super) fn current_desired_key_for_node(
         &self,
         comp: &ComputationNode,
         def: &ComputationDefinition,
@@ -3518,7 +3843,7 @@ impl CoordinatorState {
         let req_ids: Vec<RequestId> = self
             .requests
             .values()
-            .filter(|r| &r.target == target_node)
+            .filter(|r| &r.target == target_node && r.transient_scope.is_none())
             .map(|r| r.id)
             .collect();
         let sub_ids: Vec<SubscriptionId> = self
@@ -3538,12 +3863,12 @@ impl CoordinatorState {
         let force = self
             .requests
             .values()
-            .find(|r| &r.target == target_node)
+            .find(|r| &r.target == target_node && r.transient_scope.is_none())
             .map_or(ForceMode::None, |r| r.force);
         let trigger_manual = self
             .requests
             .values()
-            .any(|r| &r.target == target_node && r.trigger_manual);
+            .any(|r| &r.target == target_node && r.transient_scope.is_none() && r.trigger_manual);
 
         match self.step_target_strict(
             target_node,
@@ -3566,7 +3891,11 @@ impl CoordinatorState {
                 let strict_reqs: Vec<RequestId> = self
                     .requests
                     .values()
-                    .filter(|r| &r.target == target_node && r.mode == ReadMode::Strict)
+                    .filter(|r| {
+                        &r.target == target_node
+                            && r.transient_scope.is_none()
+                            && r.mode == ReadMode::Strict
+                    })
                     .map(|r| r.id)
                     .collect();
                 for req_id in strict_reqs {
@@ -3610,6 +3939,7 @@ impl CoordinatorState {
         let still_running = self.attempts.values().any(|a| {
             &a.node_id == node
                 && !a.kind.is_provisional()
+                && !a.is_speculative
                 && a.lifecycle == AttemptLifecycle::Running
         });
         if still_running {
@@ -3633,7 +3963,9 @@ impl CoordinatorState {
         let matching: Vec<RequestId> = self
             .requests
             .values()
-            .filter(|r| &r.target == node && r.generation == generation)
+            .filter(|r| {
+                &r.target == node && r.transient_scope.is_none() && r.generation == generation
+            })
             .map(|r| r.id)
             .collect();
         for req_id in matching {
@@ -3654,7 +3986,9 @@ impl CoordinatorState {
         let matching: Vec<RequestId> = self
             .requests
             .values()
-            .filter(|r| &r.target == node && r.mode == ReadMode::Preview)
+            .filter(|r| {
+                &r.target == node && r.transient_scope.is_none() && r.mode == ReadMode::Preview
+            })
             .map(|r| r.id)
             .collect();
         for req_id in matching {
@@ -3674,7 +4008,11 @@ impl CoordinatorState {
         let matching: Vec<RequestId> = self
             .requests
             .values()
-            .filter(|r| r.target == att.node_id && r.mode == ReadMode::Preview)
+            .filter(|r| {
+                r.target == att.node_id
+                    && r.transient_scope.is_none()
+                    && r.mode == ReadMode::Preview
+            })
             .map(|r| r.id)
             .collect();
         for req_id in matching {
@@ -3700,7 +4038,9 @@ impl CoordinatorState {
         let matching: Vec<RequestId> = self
             .requests
             .values()
-            .filter(|r| &r.target == node && r.mode == ReadMode::Strict)
+            .filter(|r| {
+                &r.target == node && r.transient_scope.is_none() && r.mode == ReadMode::Strict
+            })
             .map(|r| r.id)
             .collect();
         if matching.is_empty() {
@@ -3714,7 +4054,7 @@ impl CoordinatorState {
         }
     }
 
-    fn resolve_requests_for_cancelled_attempt(
+    pub(super) fn resolve_requests_for_cancelled_attempt(
         &mut self,
         att: &ActiveAttempt,
         actions: &mut Vec<OutboundAction>,
@@ -3874,7 +4214,7 @@ impl CoordinatorState {
             let mut dep_targets: BTreeSet<NodeId> = self
                 .requests
                 .values()
-                .filter(|r| downstream.contains(&r.target))
+                .filter(|r| r.transient_scope.is_none() && downstream.contains(&r.target))
                 .map(|r| r.target.clone())
                 .chain(
                     self.subscriptions
@@ -3887,7 +4227,7 @@ impl CoordinatorState {
             let consumers: Vec<ConsumerRef> = self
                 .requests
                 .values()
-                .filter(|r| downstream.contains(&r.target))
+                .filter(|r| r.transient_scope.is_none() && downstream.contains(&r.target))
                 .map(|r| ConsumerRef::Request(r.id))
                 .chain(
                     self.subscriptions
