@@ -263,15 +263,37 @@ pub enum ComputationError {
         message: String,
     },
 
+    /// The registered algorithm reported an explicitly safe temporary failure
+    /// eligible for bounded automatic retries (RFC 0001 §5, Q42).
+    #[error("temporary computation failure [{code}]: {message}")]
+    TemporaryFailure {
+        /// Stable machine-readable temporary failure code.
+        code: String,
+        /// Human-readable diagnostic message.
+        message: String,
+    },
+
+    /// Cooperative cancellation observed by the computation while executing.
+    #[error("computation cancelled")]
+    Cancelled,
+
     /// Canonical encoding failed for a value produced by the computation.
     #[error(transparent)]
     Identity(#[from] IdentityError),
 }
 
 impl ComputationError {
-    /// Construct a domain execution failure with a machine-readable code and message.
+    /// Construct a non-retryable domain execution failure with a machine-readable code and message.
     pub fn execution_failed(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::ExecutionFailed {
+            code: code.into(),
+            message: message.into(),
+        }
+    }
+
+    /// Construct an explicitly retryable temporary failure with a machine-readable code and message.
+    pub fn temporary_failure(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::TemporaryFailure {
             code: code.into(),
             message: message.into(),
         }
@@ -375,6 +397,56 @@ pub enum EvalError {
     /// Underlying identity or canonicalization error.
     #[error(transparent)]
     Identity(#[from] IdentityError),
+}
+
+/// Errors returned by interactive [`crate::Coordinator`] operations.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum CoordinatorError {
+    /// Underlying graph, input, schema, or evaluation error.
+    #[error(transparent)]
+    Eval(#[from] EvalError),
+
+    /// Bounded work queue is at capacity and rejected new admission (RFC 0001 §5, Q43).
+    #[error("coordinator work queue saturated (queued {queued} / capacity {capacity})")]
+    QueueSaturated {
+        /// Configured maximum queue capacity.
+        capacity: usize,
+        /// Number of currently queued items.
+        queued: usize,
+    },
+
+    /// Request was cancelled or superseded before completing.
+    #[error("request for target '{target}' was cancelled or superseded")]
+    RequestCancelled {
+        /// Target node identifier.
+        target: NodeId,
+    },
+
+    /// Blocking request wait exceeded the caller's timeout.
+    #[error("request for target '{target}' timed out")]
+    RequestTimedOut {
+        /// Target node identifier.
+        target: NodeId,
+    },
+
+    /// Coordinator has been shut down and no longer accepts work.
+    #[error("coordinator has shut down")]
+    Shutdown,
+
+    /// Host execution adapter rejected job submission.
+    #[error("execution adapter rejected job: {message}")]
+    ExecutorRejected {
+        /// Reason reported by the execution adapter.
+        message: String,
+    },
+
+    /// Coordinator configuration contained invalid bounds.
+    #[error("invalid coordinator configuration: {message}")]
+    InvalidConfig {
+        /// Explanation of the invalid setting.
+        message: String,
+    },
 }
 
 fn format_cycle_path(path: &[NodeId]) -> String {

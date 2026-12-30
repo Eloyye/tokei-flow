@@ -44,12 +44,12 @@ use crate::value::{
 
 /// Last validated binding recorded for a computation node.
 #[derive(Clone, Debug)]
-struct NodeBinding {
-    computation_key: ComputationKey,
-    artifact_id: ArtifactId,
-    equivalence_digest: EquivalenceDigest,
-    equivalence_contract: EquivalenceContractDescriptor,
-    dependencies: BTreeMap<PortName, DependencyEvidence>,
+pub(crate) struct NodeBinding {
+    pub(crate) computation_key: ComputationKey,
+    pub(crate) artifact_id: ArtifactId,
+    pub(crate) equivalence_digest: EquivalenceDigest,
+    pub(crate) equivalence_contract: EquivalenceContractDescriptor,
+    pub(crate) dependencies: BTreeMap<PortName, DependencyEvidence>,
 }
 
 /// Public provenance view of a node's currently active binding.
@@ -160,6 +160,22 @@ impl Engine {
     /// engine via [`Engine::with_catalog`].
     pub fn into_catalog(self) -> Catalog {
         self.catalog
+    }
+
+    pub(crate) fn catalog_mut(&mut self) -> &mut Catalog {
+        &mut self.catalog
+    }
+
+    pub(crate) fn binding(&self, node: &NodeId) -> Option<&NodeBinding> {
+        self.current_bindings.get(node)
+    }
+
+    pub(crate) fn set_binding(&mut self, node: NodeId, binding: NodeBinding) {
+        self.current_bindings.insert(node, binding);
+    }
+
+    pub(crate) fn remove_binding(&mut self, node: &NodeId) {
+        self.current_bindings.remove(node);
     }
 
     /// Borrow the current authoritative [`InputSnapshot`].
@@ -1030,7 +1046,7 @@ impl Engine {
     }
 }
 
-fn validate_output(
+pub(crate) fn validate_output(
     node: &NodeId,
     def: &ComputationDefinition,
     value: &ValueEnvelope,
@@ -1046,7 +1062,7 @@ fn validate_output(
     Ok(def.equivalence().equivalence_digest(value)?)
 }
 
-fn needs_provenance_repair(reuse_input: ReuseCheckInput) -> bool {
+pub(crate) fn needs_provenance_repair(reuse_input: ReuseCheckInput) -> bool {
     // A forced miss can mask incompatible provenance. Check compatibility
     // independently of the caller's execution policy before repairing it.
     matches!(
@@ -1513,7 +1529,28 @@ pub(crate) fn compute_computation_key(
     def: &ComputationDefinition,
     dependencies: &BTreeMap<PortName, DependencyEvidence>,
 ) -> ComputationKey {
-    let mut enc = CanonicalEncoder::new(domains::COMPUTATION_KEY);
+    compute_key_in_domain(domains::COMPUTATION_KEY, comp, def, dependencies)
+}
+
+/// Compute a domain-separated provisional key for the bounded preview cache.
+///
+/// Uses [`domains::PROVISIONAL_KEY`] so provisional keys can never collide with
+/// authoritative [`ComputationKey`]s in the validated [`Catalog`].
+pub(crate) fn compute_provisional_key(
+    comp: &ComputationNode,
+    def: &ComputationDefinition,
+    dependencies: &BTreeMap<PortName, DependencyEvidence>,
+) -> ComputationKey {
+    compute_key_in_domain(domains::PROVISIONAL_KEY, comp, def, dependencies)
+}
+
+fn compute_key_in_domain(
+    domain: &str,
+    comp: &ComputationNode,
+    def: &ComputationDefinition,
+    dependencies: &BTreeMap<PortName, DependencyEvidence>,
+) -> ComputationKey {
+    let mut enc = CanonicalEncoder::new(domain);
     enc.write_u32(KEY_ENCODING_VERSION);
     encode_computation_header(&mut enc, comp, def);
 
@@ -1542,7 +1579,7 @@ pub(crate) fn compute_computation_key(
     ComputationKey::from_digest(enc.finish())
 }
 
-fn build_reuse_check_input(
+pub(crate) fn build_reuse_check_input(
     def: &ComputationDefinition,
     comp: &ComputationNode,
     key: ComputationKey,
@@ -1602,7 +1639,7 @@ fn build_reuse_check_input(
     }
 }
 
-fn determine_reuse_source(
+pub(crate) fn determine_reuse_source(
     prior: Option<&NodeBinding>,
     entry: &CatalogEntry,
     comp: &ComputationNode,
@@ -1623,7 +1660,10 @@ fn determine_reuse_source(
     }
 }
 
-fn conflict_block_reasons(slot: Option<&CatalogSlot>, key: ComputationKey) -> Vec<BlockReason> {
+pub(crate) fn conflict_block_reasons(
+    slot: Option<&CatalogSlot>,
+    key: ComputationKey,
+) -> Vec<BlockReason> {
     if let Some(CatalogSlot::Conflicted(c)) = slot {
         vec![BlockReason::ConflictingEvidence {
             computation_key: c.computation_key,
@@ -1639,7 +1679,7 @@ fn conflict_block_reasons(slot: Option<&CatalogSlot>, key: ComputationKey) -> Ve
     }
 }
 
-fn should_force_node(mode: ForceMode, node: &NodeId, target: &NodeId) -> bool {
+pub(crate) fn should_force_node(mode: ForceMode, node: &NodeId, target: &NodeId) -> bool {
     match mode {
         ForceMode::None => false,
         ForceMode::TargetOnly => node == target,
@@ -1686,11 +1726,15 @@ const fn classify_reconsideration(
     }
 }
 
-fn computation_error_to_failure(err: &ComputationError) -> FailureInfo {
+pub(crate) fn computation_error_to_failure(err: &ComputationError) -> FailureInfo {
     match err {
         ComputationError::ExecutionFailed { code, message } => {
             FailureInfo::new(code.clone(), message.clone())
         }
+        ComputationError::TemporaryFailure { code, message } => {
+            FailureInfo::retryable(code.clone(), message.clone())
+        }
+        ComputationError::Cancelled => FailureInfo::new("cancelled", "computation cancelled"),
         ComputationError::MissingPort(port) => {
             FailureInfo::new("missing_port", format!("missing port '{port}'"))
         }

@@ -2,14 +2,14 @@
 
 [Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md) · [Verification strategy](verification/strategy.md)
 
-**The first usable MVP ends at M3.** M0–M3 form the initial development sequence. M4–M8 describe conditional capabilities. M0 has been accepted ([ADR 0001](decisions/0001-m0-engine.md)), and **M1 is merged** ([M1 core design](milestones/M1-core.md) · [M1 findings](milestones/M1-findings.md)). [M2 is implemented](milestones/M2-python.md) with macOS arm64 verification pending.
+**The first usable MVP ends at M3.** M0–M3 form the initial development sequence. M4–M8 describe conditional capabilities. M0 has been accepted ([ADR 0001](decisions/0001-m0-engine.md)), **M1 and M2 are merged** ([M1 core design](milestones/M1-core.md) · [M1 findings](milestones/M1-findings.md) · [M2 Python guide](milestones/M2-python.md)), and **M3 is implemented** ([M3 interactive guide](milestones/M3-interactive.md) · [M3 findings](milestones/M3-findings.md)).
 
 | Milestone | Deliverable | Status | Prerequisite |
 |---|---|---|---|
 | M0 | Workload baseline and architecture decision | Accepted ([ADR 0001](decisions/0001-m0-engine.md)) | Representative fixtures and access to the pinned reference for host claims |
 | M1 | Standalone Rust evaluator | Merged ([M1 findings](milestones/M1-findings.md)) | M0 engine decision |
-| M2 | Python binding and developer workflow | [Implemented, macOS check pending](milestones/M2-python.md) | M1 review approval and M0 packaging experiment |
-| M3 | Interactive manager and two-stage trial | Not started | M2 conformance, opt-in host integration |
+| M2 | Python binding and developer workflow | Merged ([M2 Python guide](milestones/M2-python.md)) | M1 review approval and M0 packaging experiment |
+| M3 | Interactive manager and two-stage trial | Implemented ([M3 guide](milestones/M3-interactive.md) · [M3 findings](milestones/M3-findings.md)) | M2 conformance, opt-in host integration |
 | M4 | Durable, pluggable result storage | Conditional | Evidence of value across restarts |
 | M5 | Temporal coverage and worker-aware reuse | Conditional | Measured opportunity and trustworthy input contracts |
 | M6 | Advanced interactive scheduling | Conditional | Measured responsiveness or capacity problem |
@@ -53,6 +53,8 @@ Deliver isolated installation, typed registration of existing functions, decorat
 ## M3. Interactive MVP
 
 **M3** delivers one authoritative coordinator with concurrent host workers, reactive subscriptions, sync and async requests, event notifications, bounded work sharing, cancellation, generations, safe retry, provisional reads and strict reads. Exercise immediate, on-demand, manual, latest-only and debounced work. Keep the host's durable cache authoritative while TokeiFlow manages in-memory state.
+
+**Implementation.** Delivered in [`crates/tokeiflow`](../crates/tokeiflow/src/coordinator/mod.rs), [`crates/tokeiflow-python`](../crates/tokeiflow-python/src/coordinator.rs), [`python/tokeiflow`](../python/tokeiflow/__init__.py), [`fixtures/interactive-v1.json`](../fixtures/interactive-v1.json), [`crates/tokeiflow/tests/two_stage_trial.rs`](../crates/tokeiflow/tests/two_stage_trial.rs), and [`python/examples/two_stage_trial.py`](../python/examples/two_stage_trial.py). See the [M3 interactive guide](milestones/M3-interactive.md) and [M3 findings](milestones/M3-findings.md) for API contracts, Kani proofs, mutation audit, benchmarks, and trial evaluation.
 
 ### Integration sequence
 

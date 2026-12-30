@@ -1,0 +1,126 @@
+{
+  "version": 1,
+  "description": "Shared M3 interactive two-stage conformance scenario for Rust and Python (A06, A07, A09, A13, A16).",
+  "workspace": "trial-match",
+  "steps": [
+    {
+      "name": "initial_current",
+      "inputs": {
+        "ball_path": 100,
+        "court_cal": 10,
+        "recorded_shots": 11,
+        "repeated_frames": 2,
+        "players": 7
+      },
+      "expect": {
+        "flight_strict": {"freshness": "Current", "value": 1217, "reused": false},
+        "events_strict": {"freshness": "Current", "value": 2107, "reused": false},
+        "flight_calls": 1,
+        "events_calls": 1
+      }
+    },
+    {
+      "name": "player_pending_preview_shared",
+      "inputs": {
+        "players": {"pending": "P8"}
+      },
+      "repeat_preview_reads": 3,
+      "expect": {
+        "flight_strict": {"freshness": "Unavailable", "strict_pending": true},
+        "events_strict": {"freshness": "Unavailable", "strict_pending": true},
+        "flight_preview": {
+          "freshness": "Provisional",
+          "value": 1217,
+          "desired": "P8",
+          "strict_status": "Pending",
+          "second_read_reused": true
+        },
+        "events_preview": {
+          "freshness": "Provisional",
+          "value": 2107,
+          "desired": "P8",
+          "strict_status": "Pending",
+          "second_read_reused": true
+        },
+        "flight_calls": 1,
+        "events_calls": 1
+      }
+    },
+    {
+      "name": "bounce_edit_while_pending_isolates_events",
+      "inputs": {
+        "recorded_shots": 12
+      },
+      "repeat_preview_reads": 2,
+      "expect": {
+        "flight_strict": {"freshness": "Unavailable", "strict_pending": true},
+        "events_strict": {"freshness": "Unavailable", "strict_pending": true},
+        "flight_preview": {
+          "freshness": "Provisional",
+          "value": 1317,
+          "desired": "P8",
+          "strict_status": "Pending",
+          "second_read_reused": true
+        },
+        "events_preview": {
+          "freshness": "Provisional",
+          "value": 2107,
+          "desired": "P8",
+          "strict_status": "Pending",
+          "second_read_reused": true
+        },
+        "flight_calls": 1,
+        "events_calls": 0
+      }
+    },
+    {
+      "name": "player_final_p9_promotes_neither_preview",
+      "inputs": {
+        "players": 9
+      },
+      "expect": {
+        "flight_strict": {"freshness": "Current", "value": 1319, "reused": false},
+        "events_strict": {"freshness": "Current", "value": 2109, "reused": false},
+        "flight_calls": 1,
+        "events_calls": 1
+      }
+    },
+    {
+      "name": "undo_recovers_history_with_new_generation",
+      "inputs": {
+        "players": 7,
+        "recorded_shots": 11
+      },
+      "expect": {
+        "flight_strict": {"freshness": "Current", "value": 1217, "reused": true},
+        "events_strict": {"freshness": "Current", "value": 2107, "reused": true},
+        "flight_calls": 0,
+        "events_calls": 0
+      }
+    },
+    {
+      "name": "player_failure_coexists_with_eligible_preview",
+      "inputs": {
+        "players": {"failed": ["solver_oom", "tracking worker out of memory"]}
+      },
+      "expect": {
+        "flight_strict": {"freshness": "Unavailable", "failure_code": "solver_oom"},
+        "events_strict": {"freshness": "Unavailable", "failure_code": "solver_oom"},
+        "flight_preview": {
+          "freshness": "Provisional",
+          "value": 1217,
+          "failure_code": "solver_oom",
+          "strict_status": "Failed"
+        },
+        "events_preview": {
+          "freshness": "Provisional",
+          "value": 2107,
+          "failure_code": "solver_oom",
+          "strict_status": "Failed"
+        },
+        "flight_calls": 0,
+        "events_calls": 0
+      }
+    }
+  ]
+}

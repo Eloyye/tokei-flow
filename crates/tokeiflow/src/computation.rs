@@ -316,6 +316,24 @@ impl<'a> Invocation<'a> {
 pub type ComputationFn =
     Arc<dyn Fn(&Invocation<'_>) -> Result<ValueEnvelope, ComputationError> + Send + Sync + 'static>;
 
+/// Type-erased cooperative computation closure receiving an [`crate::ExecutionContext`]
+/// for cancellation polling and bounded progress reporting.
+pub type InteractiveComputationFn = Arc<
+    dyn Fn(
+            &Invocation<'_>,
+            &crate::executor::ExecutionContext,
+        ) -> Result<ValueEnvelope, ComputationError>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+#[derive(Clone)]
+enum ComputationExecutor {
+    Pure(ComputationFn),
+    Interactive(InteractiveComputationFn),
+}
+
 /// Registered contract and executable function for one kind of computation.
 #[derive(Clone)]
 pub struct ComputationDefinition {
@@ -325,7 +343,7 @@ pub struct ComputationDefinition {
     output_schema: ValueSchema,
     equivalence: EquivalenceContract,
     cache_policy: CachePolicy,
-    executor: ComputationFn,
+    executor: ComputationExecutor,
 }
 
 impl fmt::Debug for ComputationDefinition {
@@ -404,7 +422,27 @@ impl ComputationDefinition {
     ///
     /// Useful for independent clean-run reference evaluators that bypass engine caching.
     pub fn invoke(&self, invocation: &Invocation<'_>) -> Result<ValueEnvelope, ComputationError> {
-        (self.executor)(invocation)
+        match &self.executor {
+            ComputationExecutor::Pure(func) => func(invocation),
+            ComputationExecutor::Interactive(func) => {
+                let detached =
+                    crate::executor::ExecutionContext::detached(invocation.target().clone());
+                func(invocation, &detached)
+            }
+        }
+    }
+
+    /// Invoke the registered function with an interactive [`crate::ExecutionContext`]
+    /// supporting cooperative cancellation and progress reporting.
+    pub fn invoke_with_context(
+        &self,
+        invocation: &Invocation<'_>,
+        context: &crate::executor::ExecutionContext,
+    ) -> Result<ValueEnvelope, ComputationError> {
+        match &self.executor {
+            ComputationExecutor::Pure(func) => func(invocation),
+            ComputationExecutor::Interactive(func) => func(invocation, context),
+        }
     }
 }
 
@@ -479,11 +517,53 @@ impl ComputationBuilder {
         })
     }
 
+    /// Finalize the definition with a cooperative typed function receiving [`crate::ExecutionContext`].
+    pub fn build_interactive<Out, F>(self, func: F) -> Result<ComputationDefinition, GraphError>
+    where
+        Out: FlowValue,
+        F: Fn(&Invocation<'_>, &crate::executor::ExecutionContext) -> Result<Out, ComputationError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        if self.typed_output && Out::schema() != self.output_schema {
+            return Err(GraphError::IncompatibleOutputSchema {
+                computation: self.kind,
+                expected: Box::new(self.output_schema),
+                actual: Box::new(Out::schema()),
+            });
+        }
+        let output_schema = self.output_schema.clone();
+        self.build_raw_interactive(move |inv, ctx| {
+            let value = func(inv, ctx)?;
+            let env = ValueEnvelope::with_schema(value, output_schema.clone())?;
+            Ok(env)
+        })
+    }
+
     /// Finalize the definition with a raw [`ValueEnvelope`]-returning function.
     pub fn build_raw<F>(self, func: F) -> Result<ComputationDefinition, GraphError>
     where
         F: Fn(&Invocation<'_>) -> Result<ValueEnvelope, ComputationError> + Send + Sync + 'static,
     {
+        self.finalize(ComputationExecutor::Pure(Arc::new(func)))
+    }
+
+    /// Finalize the definition with a raw cooperative [`ValueEnvelope`]-returning function.
+    pub fn build_raw_interactive<F>(self, func: F) -> Result<ComputationDefinition, GraphError>
+    where
+        F: Fn(
+                &Invocation<'_>,
+                &crate::executor::ExecutionContext,
+            ) -> Result<ValueEnvelope, ComputationError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.finalize(ComputationExecutor::Interactive(Arc::new(func)))
+    }
+
+    fn finalize(self, executor: ComputationExecutor) -> Result<ComputationDefinition, GraphError> {
         validate_identifier("computation_kind", self.kind.as_str())?;
         validate_identifier("schema", &self.output_schema.name).map_err(|_| {
             GraphError::InvalidSchema {
@@ -518,7 +598,7 @@ impl ComputationBuilder {
             output_schema: self.output_schema,
             equivalence: self.equivalence,
             cache_policy: self.cache_policy,
-            executor: Arc::new(func),
+            executor,
         })
     }
 }

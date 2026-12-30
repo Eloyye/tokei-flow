@@ -211,7 +211,14 @@ impl State {
     }
 
     #[staticmethod]
-    fn failed(code: String, message: String) -> Self {
-        Self(InputState::failed(code, message))
+    #[pyo3(signature = (code, message, *, retryable = false))]
+    fn failed(code: String, message: String, retryable: bool) -> Self {
+        if retryable {
+            Self(InputState::Failed(tokeiflow::FailureInfo::retryable(
+                code, message,
+            )))
+        } else {
+            Self(InputState::failed(code, message))
+        }
     }
 }
