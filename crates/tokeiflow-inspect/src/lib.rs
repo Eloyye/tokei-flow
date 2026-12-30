@@ -55,6 +55,9 @@ fn validate(graph: &GraphInspection) -> Result<(), &'static str> {
         identifier(def.kind.as_str())?;
         identifier(&def.output_schema.name)?;
         identifier(&def.equivalence.contract_id)?;
+        if let Some(profile) = &def.external_profile {
+            identifier(profile.as_str())?;
+        }
         let mut required = 0;
         for port in &def.ports {
             identifier(port.name.as_str())?;
@@ -170,6 +173,11 @@ fn restrict(graph: &mut GraphInspection, target: &str) -> Result<(), &'static st
 }
 
 fn render(graph: &GraphInspection) -> String {
+    let profiles: BTreeMap<_, _> = graph
+        .definitions
+        .iter()
+        .filter_map(|def| Some((&def.kind, def.external_profile.as_ref()?)))
+        .collect();
     let mut out = format!("Nodes: {}  Edges: {}", graph.node_count, graph.edge_count);
     for node in &graph.nodes {
         let _ = write!(out, "\n{:?}  ", node.id.as_str());
@@ -184,6 +192,9 @@ fn render(graph: &GraphInspection) -> String {
                 ..
             } => {
                 let _ = write!(out, "{kind}@{version} -> {output_schema}");
+                if let Some(profile) = profiles.get(kind) {
+                    let _ = write!(out, " [external: {profile}]");
+                }
             }
         }
     }

@@ -71,6 +71,16 @@ pub(crate) fn parse_priority(priority: &str) -> PyResult<Priority> {
     }
 }
 
+pub(crate) fn parse_supersession(policy: &str) -> PyResult<SupersessionPolicy> {
+    match policy {
+        "cancel" | "cancel_cooperative" => Ok(SupersessionPolicy::CancelCooperative),
+        "complete_for_reuse" => Ok(SupersessionPolicy::CompleteForReuse),
+        _ => Err(PyValueError::new_err(
+            "supersession must be 'cancel' or 'complete_for_reuse'",
+        )),
+    }
+}
+
 pub(crate) const fn priority_str(priority: Priority) -> &'static str {
     match priority {
         Priority::Background => "background",
@@ -212,15 +222,7 @@ impl NativeNodePolicy {
             }
         };
 
-        let super_policy = match supersession {
-            "cancel" | "cancel_cooperative" => SupersessionPolicy::CancelCooperative,
-            "complete_for_reuse" => SupersessionPolicy::CompleteForReuse,
-            _ => {
-                return Err(PyValueError::new_err(
-                    "supersession must be 'cancel' or 'complete_for_reuse'",
-                ));
-            }
-        };
+        let super_policy = parse_supersession(supersession)?;
 
         let retry = if max_auto_retries == 0 {
             RetryPolicy::none()
@@ -629,7 +631,7 @@ impl NativeTransientScope {
 /// Authoritative native interactive coordinator backed by Rust worker thread pools.
 #[pyclass(module = "tokeiflow")]
 pub(crate) struct NativeCoordinator {
-    inner: Coordinator,
+    pub(crate) inner: Coordinator,
     manual_clock: Option<Arc<ManualClock>>,
 }
 

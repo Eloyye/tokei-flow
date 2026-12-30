@@ -57,3 +57,7 @@ test = true
 [[example]]
 name = "scheduling_trial"
 test = true
+
+[[example]]
+name = "external_trial"
+test = true

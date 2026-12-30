@@ -71,7 +71,7 @@ Keep the pure core in safe Rust. Isolate native interface code and review owners
 | M1 | A conflicting dependency cannot justify a current hit | Small pure predicates over declared inputs. Completeness of the declarations needs independent review. |
 | M3 | Only the desired, eligible attempt can publish as current | Symbolic generation, epoch, key, attempt, cancellation and preview states. Include a reachable successful path. |
 | M5 | Sample counts do not wrap, iteration terminates and coverage partitions correctly | Full arithmetic domains where feasible, bounded iterators and masks with explicit limits |
-| M7 | Changed, expired or missing authority blocks dispatch | Pure authorization transition. Provider behavior remains an integration concern. |
+| M7 | Changed, expired or missing authority blocks dispatch | Pure authorization, submission and delivery transitions (`prove_m7_*`). Provider behavior remains an integration concern. |
 
 Record the production function checked, assumptions, bounds, tool version, expected harnesses and outcome. A timeout or absent harness is unresolved. A proof of one predicate does not prove durability, model parity or whole-system correctness.
 

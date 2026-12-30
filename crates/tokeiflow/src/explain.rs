@@ -8,8 +8,8 @@
 use std::collections::BTreeMap;
 
 use crate::id::{
-    ArtifactId, AttemptId, ComputationKey, EquivalenceDigest, Generation, NodeId, PlanId, PortName,
-    Revision, TargetId,
+    ArtifactId, AttemptId, ComputationKey, EquivalenceDigest, ExecutionProfile, Generation, NodeId,
+    PlanId, PortName, Revision, SubmissionId, TargetId,
 };
 use crate::input::{FailureInfo, InputStateKind, UnavailabilityReason};
 use crate::value::{EquivalenceContractDescriptor, ValueEnvelope};
@@ -91,6 +91,37 @@ pub enum StorageIssue {
     CleanupFailed,
 }
 
+/// What an external result is waiting for (M7).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ExternalStatus {
+    /// Nothing was submitted. A host must approve a proposal before work can start.
+    #[default]
+    AuthorizationRequired,
+    /// The provider acknowledged the job and it is still running.
+    InProgress {
+        /// Submission that owns the job.
+        submission: SubmissionId,
+    },
+    /// A submission may or may not have reached the provider. It blocks resubmission.
+    Uncertain {
+        /// Submission awaiting definitive evidence.
+        submission: SubmissionId,
+    },
+    /// The provider finished, and the result can be collected without paying again.
+    ResultAvailable {
+        /// Submission that holds the result.
+        submission: SubmissionId,
+    },
+}
+
+impl ExternalStatus {
+    /// Whether a submission already exists, so new work must not be proposed for this key.
+    pub const fn is_submitted(self) -> bool {
+        !matches!(self, Self::AuthorizationRequired)
+    }
+}
+
 /// Structured reason explaining why a node is blocked from proceeding.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -147,6 +178,15 @@ pub enum BlockReason {
         existing_artifact: ArtifactId,
         /// Conflicting observed artifact identity.
         observed_artifact: ArtifactId,
+    },
+    /// The result can come only from an external backend and is not available yet (M7).
+    ExternalResultRequired {
+        /// Requested computation key.
+        computation_key: ComputationKey,
+        /// Profile a backend must offer.
+        profile: ExecutionProfile,
+        /// What the result is waiting for.
+        status: ExternalStatus,
     },
 }
 
@@ -270,6 +310,20 @@ pub enum NodePlanStatus {
         /// Input ports that changed relative to the prior binding.
         changed_inputs: Vec<InputChange>,
     },
+    /// All inputs are known, no compatible result exists, and only an approved external
+    /// submission can produce one (M7). Evaluation never starts this work.
+    RequiresExternal {
+        /// Resolved semantic computation key.
+        computation_key: ComputationKey,
+        /// Profile a backend must offer.
+        profile: ExecutionProfile,
+        /// Why no existing result applies.
+        miss_reason: MissReason,
+        /// Why this node was reconsidered.
+        reconsideration: ReconsiderationReason,
+        /// Input ports that changed relative to the prior binding.
+        changed_inputs: Vec<InputChange>,
+    },
     /// Decision cannot be finalized until one or more upstream computations produce outputs.
     Deferred {
         /// Direct upstream nodes whose outputs are not yet known without executing.
@@ -306,6 +360,9 @@ pub enum PlanOutcome {
     NeedsExecution,
     /// Target is blocked by missing, unavailable, failed, or conflicting evidence.
     Blocked,
+    /// Target needs at least one external result that requires authorization (M7).
+    /// Local work elsewhere in the plan can still run.
+    NeedsExternalExecution,
 }
 
 /// Complete, inspectable, side-effect-free evaluation plan for a requested target.
@@ -349,6 +406,19 @@ impl Plan {
         self.reachable_order
             .iter()
             .filter(|id| matches!(self.nodes[*id].status, NodePlanStatus::Execute { .. }))
+            .collect()
+    }
+
+    /// Return all nodes that need an authorized external submission, in deterministic order.
+    pub fn external_nodes(&self) -> Vec<&NodeId> {
+        self.reachable_order
+            .iter()
+            .filter(|id| {
+                matches!(
+                    self.nodes[*id].status,
+                    NodePlanStatus::RequiresExternal { .. }
+                )
+            })
             .collect()
     }
 

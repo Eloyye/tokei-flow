@@ -582,6 +582,7 @@ impl CoordinatorState {
         if summary.readiness != AggregateReadiness::Ready {
             let decision = evaluate_prefetch_authorization(PrefetchAuthInput {
                 allow_speculative: false,
+                requires_external: def.is_external(),
                 is_manual_policy: false,
                 memory_cache_enabled: false,
                 pool_speculative_allowed: false,
@@ -632,6 +633,7 @@ impl CoordinatorState {
 
         let auth = evaluate_prefetch_authorization(PrefetchAuthInput {
             allow_speculative: policy.allow_speculative,
+            requires_external: def.is_external(),
             is_manual_policy: policy.execution == ExecutionPolicy::Manual,
             memory_cache_enabled: def.cache_policy().memory(),
             pool_speculative_allowed,
@@ -1440,6 +1442,7 @@ impl CoordinatorState {
                 mode: options.mode,
                 generation,
                 force: options.force,
+                forced: BTreeSet::new(),
                 trigger_manual: options.trigger_manual,
                 priority: options.priority,
                 transient_scope: Some(scope_id),
@@ -1693,6 +1696,10 @@ impl CoordinatorState {
             );
         }
 
+        if let Some(profile) = def.external_profile() {
+            let state = self.external_walk(comp, profile, plan.semantic_key);
+            return (state, is_ov, Some(plan));
+        }
         (WalkNode::ManualIdle, is_ov, Some(plan))
     }
 
@@ -1959,7 +1966,7 @@ impl CoordinatorState {
                     else {
                         continue;
                     };
-                    let force_this = should_force_node(options.force, &comp.id, target_node);
+                    let force_this = should_force_node(options.force, &def, &comp.id, target_node);
                     let (walk_res, is_ov, plan_opt) = self.step_transient_comp_node(
                         scope_id,
                         scope_gen,
@@ -2120,6 +2127,13 @@ impl CoordinatorState {
             ));
         };
         let is_ov = plan.overridden;
+        let force_this = force_this
+            && self.consume_force(
+                requesting_target,
+                Some(scope_id),
+                &comp.id,
+                plan.provisional_key,
+            );
 
         // 1. Read-only check against authoritative validated catalog (zero writes!).
         if !force_this {
@@ -2246,6 +2260,12 @@ impl CoordinatorState {
                 true,
                 Some(plan),
             ));
+        }
+
+        // A transient edit can never submit external work (A11, A17).
+        if let Some(profile) = def.external_profile() {
+            let state = self.external_walk(comp, profile, plan.semantic_key);
+            return Ok((state, is_ov, Some(plan)));
         }
 
         // 5. Execution policy gate: respect Manual and LatestOnly (A17)!

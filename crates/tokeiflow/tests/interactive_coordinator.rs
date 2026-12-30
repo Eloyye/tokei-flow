@@ -9,7 +9,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread;
@@ -18,11 +18,11 @@ use std::time::Duration;
 use common::reference_oracle::{CleanOutcome, evaluate_clean};
 use tokeiflow::{
     Catalog, ComputationDefinition, ComputationError, Coordinator, CoordinatorConfig,
-    CoordinatorError, EventKind, ExecutionOutcome, ExecutionPolicy, Freshness, GraphBuilder,
-    ManualClock, ManualExecutor, NodeBuilder, NodeId, NodePolicy, PreviewRule, ProvisionalReason,
-    ReadMode, RetryPolicy, Scope, SemanticVersion, SessionEpoch, StrictReadStatus,
-    SupersessionPolicy, ThreadPoolExecutor, UnavailabilityReason, ValueEnvelope, WorkStatus,
-    exact_dependency_evidence,
+    CoordinatorError, EventKind, ExecutionOutcome, ExecutionPolicy, ForceMode, Freshness,
+    GraphBuilder, ManualClock, ManualExecutor, NodeBuilder, NodeId, NodePolicy, PreviewRule,
+    ProvisionalReason, ReadMode, RequestOptions, RetryPolicy, Scope, SemanticVersion, SessionEpoch,
+    StrictReadStatus, SupersessionPolicy, ThreadPoolExecutor, UnavailabilityReason, ValueEnvelope,
+    WorkStatus, exact_dependency_evidence,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1214,5 +1214,102 @@ fn a06_interactive_change_pruning_and_multithreaded_stress() -> TestResult {
     assert!(coord.verify_clean("out")?.matches);
     assert_eq!(coord.subscription_count(), 0);
     coord.shutdown();
+    Ok(())
+}
+
+/// A forced request runs each reachable node once and then completes, also when several upstream
+/// nodes finish at different times, when one fails, and in a transient scope.
+#[test]
+fn forced_subgraph_requests_run_each_node_once_and_finish() -> TestResult {
+    let calls = Arc::new(Mutex::new(BTreeMap::<String, usize>::new()));
+    let fail = Arc::new(AtomicBool::new(false));
+    let mut b = GraphBuilder::with_workspace("forced");
+    b.add_input_with_value("a", 1_i64)?;
+    let (counter, failing) = (Arc::clone(&calls), Arc::clone(&fail));
+    b.register_computation(
+        ComputationDefinition::builder::<i64>("add", SemanticVersion::default())
+            .input::<i64>("x")
+            .input::<i64>("y")
+            .build(move |inv| {
+                let node = inv.target().node.to_string();
+                if node == "right" && failing.load(Ordering::SeqCst) {
+                    return Err(ComputationError::execution_failed(
+                        "broken",
+                        "forced failure",
+                    ));
+                }
+                *counter
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(node)
+                    .or_default() += 1;
+                Ok(*inv.get::<i64>("x")? + *inv.get::<i64>("y")?)
+            })?,
+    );
+    for (node, x, y) in [
+        ("left", "a", "a"),
+        ("right", "a", "left"),
+        ("target", "left", "right"),
+    ] {
+        b.add_node(NodeBuilder::new(node, "add").bind("x", x).bind("y", y));
+    }
+    let coord = Coordinator::new(b.build()?)?;
+    let force = RequestOptions::strict().force(ForceMode::ReachableSubgraph);
+    let limit = Duration::from_secs(20);
+    for round in 1..=3 {
+        let snapshot = coord
+            .request_async_with("target", force)?
+            .wait_timeout(limit)?;
+        assert!(snapshot.is_current());
+        let calls = calls
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(calls.values().copied().collect::<Vec<_>>(), [round; 3]);
+    }
+
+    let scope = coord.begin_transient_scope()?;
+    scope.set_input("a", 2_i64)?;
+    let options = RequestOptions::preview().force(ForceMode::ReachableSubgraph);
+    let snapshot = scope
+        .request_async_with("target", options)?
+        .wait_timeout(limit)?;
+    assert_eq!(
+        snapshot
+            .value
+            .and_then(|v| v.downcast_ref::<i64>().copied()),
+        Some(10)
+    );
+    scope.discard();
+
+    // A failing node is not forced again either.
+    fail.store(true, Ordering::SeqCst);
+    coord
+        .request_async_with("target", force)?
+        .wait_timeout(limit)?;
+    assert_eq!(coord.active_attempt_count(), 0);
+    Ok(())
+}
+
+/// A preview request that waited for upstream work completes when that work leaves nothing to
+/// show, here because the upstream node failed.
+#[test]
+fn preview_requests_finish_when_upstream_work_ends_without_a_result() -> TestResult {
+    let mut b = GraphBuilder::with_workspace("preview-terminal");
+    b.add_input_with_value("a", 1_i64)?;
+    b.register_computation(
+        ComputationDefinition::builder::<i64>("broken", SemanticVersion::default())
+            .input::<i64>("x")
+            .build(|_| -> Result<i64, _> {
+                Err(ComputationError::execution_failed("broken", "always fails"))
+            })?,
+    );
+    b.add_node(NodeBuilder::new("up", "broken").bind("x", "a"));
+    b.add_node(NodeBuilder::new("down", "broken").bind("x", "up"));
+    let coord = Coordinator::new(b.build()?)?;
+    let snapshot = coord
+        .request_async("down", ReadMode::Preview)?
+        .wait_timeout(Duration::from_secs(5))?;
+    assert_eq!(snapshot.freshness, Freshness::Unavailable);
+    assert!(snapshot.value.is_none());
     Ok(())
 }

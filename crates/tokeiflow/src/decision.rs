@@ -7,6 +7,14 @@
 //! and selective formal verification (such as Kani proof harnesses) over the
 //! exact production decision logic.
 
+mod external;
+
+pub use external::{
+    DispatchAuthDecision, DispatchAuthInput, ExternalDeliveryDecision, ExternalDeliveryInput,
+    ObligationPhase, ProviderObservation, evaluate_dispatch_authorization,
+    evaluate_external_delivery, evaluate_obligation_transition,
+};
+
 use crate::computation::PortKind;
 use crate::policy::Priority;
 
@@ -687,6 +695,8 @@ pub fn select_speculative_eviction_index(candidates: &[QueueCandidate]) -> Optio
 pub struct PrefetchAuthInput {
     /// Whether the target node explicitly opted in via `NodePolicy::allow_speculative`.
     pub allow_speculative: bool,
+    /// Whether the node can only be produced by an approved external submission (M7, A11).
+    pub requires_external: bool,
     /// Whether the target node uses `ExecutionPolicy::Manual` (which blocks silent prefetch).
     pub is_manual_policy: bool,
     /// Whether the node's cache policy retains results in memory (`InMemory` or `Combined`).
@@ -717,6 +727,8 @@ pub enum PrefetchAuthDecision {
     AlreadyCached,
     /// Compatible attempt is already queued or running; coalesce without starting duplicate work.
     CoalesceInFlight,
+    /// Denied because external work always needs an approved proposal (M7).
+    DeniedRequiresAuthorization,
     /// Denied because the node did not explicitly opt into speculative prefetch.
     DeniedNotAuthorized,
     /// Denied because `ExecutionPolicy::Manual` forbids silent speculative execution.
@@ -738,11 +750,11 @@ pub enum PrefetchAuthDecision {
 /// Decide whether a speculative prefetch request is authorized to admit new work.
 ///
 /// Key invariants (verified by Kani):
-/// - `Admit` is returned if and only if the node explicitly opted in (`allow_speculative`),
-///   is NOT `Manual`, has memory caching enabled, its pool allows speculative work, inputs are
+/// - `Admit` is returned if and only if the node runs locally, explicitly opted in
+///   (`allow_speculative`), is NOT `Manual`, has memory caching enabled, its pool allows speculative work, inputs are
 ///   ready, there is no conflict or latched failure, no cached or in-flight result exists,
 ///   and speculative queue budget is available.
-/// - Manual policies, unauthorized nodes, uncached/persistent-only nodes, and conflicted keys
+/// - External nodes, manual policies, unauthorized nodes, uncached/persistent-only nodes, and conflicted keys
 ///   NEVER return `Admit`.
 pub const fn evaluate_prefetch_authorization(input: PrefetchAuthInput) -> PrefetchAuthDecision {
     if input.is_conflicted {
@@ -756,6 +768,9 @@ pub const fn evaluate_prefetch_authorization(input: PrefetchAuthInput) -> Prefet
     }
     if input.already_in_flight {
         return PrefetchAuthDecision::CoalesceInFlight;
+    }
+    if input.requires_external {
+        return PrefetchAuthDecision::DeniedRequiresAuthorization;
     }
     if input.is_manual_policy {
         return PrefetchAuthDecision::DeniedManualPolicy;
@@ -1290,6 +1305,7 @@ mod kani_proofs {
     fn prove_m6_prefetch_authorization_soundness() {
         let input = PrefetchAuthInput {
             allow_speculative: kani::any(),
+            requires_external: kani::any(),
             is_manual_policy: kani::any(),
             memory_cache_enabled: kani::any(),
             pool_speculative_allowed: kani::any(),
@@ -1302,6 +1318,7 @@ mod kani_proofs {
         };
         let decision = evaluate_prefetch_authorization(input);
         let expected_admit = input.allow_speculative
+            && !input.requires_external
             && !input.is_manual_policy
             && input.memory_cache_enabled
             && input.pool_speculative_allowed
@@ -1313,7 +1330,11 @@ mod kani_proofs {
             && input.speculative_budget_available;
 
         assert_eq!(decision == PrefetchAuthDecision::Admit, expected_admit);
-        if input.is_manual_policy || !input.allow_speculative || !input.memory_cache_enabled {
+        if input.requires_external
+            || input.is_manual_policy
+            || !input.allow_speculative
+            || !input.memory_cache_enabled
+        {
             assert_ne!(decision, PrefetchAuthDecision::Admit);
         }
         kani::cover!(decision == PrefetchAuthDecision::Admit);
@@ -1622,9 +1643,9 @@ mod tests {
 
     #[test]
     fn exhaustive_m6_prefetch_and_retention_truth_tables() {
-        // Prefetch authorization: all 2^10 = 1024 states.
+        // Prefetch authorization: all 2^11 = 2048 states.
         let mut admit_count = 0usize;
-        for mask in 0u16..(1u16 << 10) {
+        for mask in 0u16..(1u16 << 11) {
             let b = |i: u16| (mask & (1 << i)) != 0;
             let input = PrefetchAuthInput {
                 allow_speculative: b(0),
@@ -1637,9 +1658,11 @@ mod tests {
                 already_cached: b(7),
                 already_in_flight: b(8),
                 speculative_budget_available: b(9),
+                requires_external: b(10),
             };
             let decision = evaluate_prefetch_authorization(input);
             let expected_admit = input.allow_speculative
+                && !input.requires_external
                 && !input.is_manual_policy
                 && input.memory_cache_enabled
                 && input.pool_speculative_allowed
@@ -1650,7 +1673,8 @@ mod tests {
                 && !input.already_in_flight
                 && input.speculative_budget_available;
             assert_eq!(decision == PrefetchAuthDecision::Admit, expected_admit);
-            if input.is_manual_policy
+            if input.requires_external
+                || input.is_manual_policy
                 || !input.allow_speculative
                 || !input.memory_cache_enabled
                 || input.is_conflicted

@@ -17,12 +17,27 @@ if TYPE_CHECKING:
         from typing_extensions import Self
 
 from . import _native
+from ._external import (
+    BackendCapabilities,
+    CostEstimate,
+    ExternalBackend,
+    ExternalCoordinator,
+    ExternalWork,
+    JobStatus,
+    JournalAdapter,
+    ResourceEstimate,
+    SubmissionRejected,
+)
 from ._native import (
+    Approval,
     BlockedError,
     CallbackError,
     ConflictError,
     CoordinatorError,
+    DispatchDeniedError,
     EvaluationError,
+    ExternalError,
+    ExternalProposal,
     ExternalRef,
     GraphError,
     IdentityError,
@@ -47,17 +62,28 @@ from ._native import (
 __all__ = [
     "ABSENT",
     "UNAVAILABLE",
+    "Approval",
+    "BackendCapabilities",
     "BlockedError",
     "CallbackError",
     "ConflictError",
     "Coordinator",
     "CoordinatorError",
+    "CostEstimate",
+    "DispatchDeniedError",
     "Engine",
     "EvaluationError",
+    "ExternalBackend",
+    "ExternalCoordinator",
+    "ExternalError",
+    "ExternalProposal",
     "ExternalRef",
+    "ExternalWork",
     "GraphBuilder",
     "GraphError",
     "IdentityError",
+    "JobStatus",
+    "JournalAdapter",
     "NodePolicy",
     "PoolConfig",
     "PrefetchReceipt",
@@ -65,8 +91,10 @@ __all__ = [
     "RequestCancelledError",
     "RequestHandle",
     "RequestTimeoutError",
+    "ResourceEstimate",
     "ResultHandle",
     "Storage",
+    "SubmissionRejected",
     "Subscription",
     "TargetSnapshot",
     "TemporalIndex",
@@ -108,6 +136,15 @@ def _schema(ty: type) -> str:
     if ty not in _TYPES:
         raise TypeError(f"unsupported schema {ty!r}")
     return _TYPES[ty]
+
+
+def _cache(cache: _Cache) -> str:
+    return ("memory" if cache else "disabled") if isinstance(cache, bool) else cache
+
+
+def _check_version(version: _Version) -> None:
+    if len(version) != 3 or any(type(n) is not int for n in version):
+        raise TypeError("expected a (major, minor, patch) tuple of integers")
 
 
 def _state(value: Any) -> _native.State:
@@ -176,8 +213,7 @@ class GraphBuilder:
             or inspect.iscoroutinefunction(type(function).__call__)
         ):
             raise TypeError("expected a synchronous callable")
-        if len(version) != 3 or any(type(n) is not int for n in version):
-            raise TypeError("expected a (major, minor, patch) tuple of integers")
+        _check_version(version)
         if len(set(positional)) != len(positional) or not set(positional) <= (
             set(inputs) | set(optional or {})
         ):
@@ -189,10 +225,37 @@ class GraphBuilder:
             {k: _schema(v) for k, v in inputs.items()},
             {k: _schema(v) for k, v in (optional or {}).items()},
             _schema(output),
-            ("memory" if cache else "disabled") if isinstance(cache, bool) else cache,
+            _cache(cache),
         )
         self._functions[kind] = callback
         return function
+
+    def external(
+        self,
+        kind: str,
+        *,
+        version: _Version,
+        profile: str,
+        inputs: Mapping[str, type],
+        output: type,
+        optional: Mapping[str, type] | None = None,
+        cache: _Cache = True,
+    ) -> None:
+        """Declare a computation that only an authorized external backend can run.
+
+        profile names the rules a backend must satisfy. Only an ExternalCoordinator can start
+        it: requests, retries, forced requests and prefetch report that it needs authorization.
+        """
+        _check_version(version)
+        self._builder.register_external(
+            kind,
+            version,
+            profile,
+            {k: _schema(v) for k, v in inputs.items()},
+            {k: _schema(v) for k, v in (optional or {}).items()},
+            _schema(output),
+            _cache(cache),
+        )
 
     def computation(
         self,

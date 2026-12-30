@@ -76,6 +76,7 @@ pub mod engine;
 pub mod error;
 pub mod executor;
 pub mod explain;
+pub mod external;
 pub mod graph;
 pub mod id;
 pub mod input;
@@ -93,7 +94,7 @@ pub use catalog::{
     Catalog, CatalogConflict, CatalogEntry, CatalogEntrySummary, CatalogInsertOutcome,
     CatalogInspection, CatalogSlot, DependencyEvidence, EvidenceOrigin,
 };
-pub use clock::{Clock, ManualClock, SystemClock};
+pub use clock::{Clock, ExpiryClock, ManualClock, SystemClock};
 pub use computation::{
     CachePolicy, ComputationBuilder, ComputationDefinition, ComputationFn,
     InteractiveComputationFn, Invocation, Parameters, PortKind, PortSpec, ResolvedPortValue, Scope,
@@ -104,7 +105,7 @@ pub use coordinator::{
     ProvisionalReason, RequestHandle, RequestOptions, SchedulerInspection, StrictReadStatus,
     Subscription, TargetSnapshot, TargetSnapshotMetadata, TransientScope, WorkStatus,
 };
-pub use decision::PrefetchAuthDecision;
+pub use decision::{DispatchAuthDecision, ObligationPhase, PrefetchAuthDecision};
 pub use engine::{Engine, TargetProvenance, exact_dependency_evidence};
 pub use error::{
     ComputationError, CoordinatorError, EvalError, FloatIssue, GraphError, IdentityError,
@@ -114,9 +115,18 @@ pub use executor::{
     ExecutionOutcome, ManualExecutor, PendingJobInfo, ProgressReporter, ThreadPoolExecutor,
 };
 pub use explain::{
-    BlockReason, EvalOptions, EvaluationExplanation, EvaluationReport, ForceMode, InputChange,
-    MissReason, NodeEvaluation, NodeEvaluationStatus, NodePlan, NodePlanStatus, Plan, PlanOutcome,
-    PrunedEdge, ReconsiderationReason, ReuseSource, StorageIssue,
+    BlockReason, EvalOptions, EvaluationExplanation, EvaluationReport, ExternalStatus, ForceMode,
+    InputChange, MissReason, NodeEvaluation, NodeEvaluationStatus, NodePlan, NodePlanStatus, Plan,
+    PlanOutcome, PrunedEdge, ReconsiderationReason, ReuseSource, StorageIssue,
+};
+#[cfg(all(feature = "storage", unix))]
+pub use external::FileJournal;
+pub use external::{
+    Approval, BackendCapabilities, CancelReply, CostEstimate, DispatchAuthority, ExclusionReason,
+    ExternalBackend, ExternalCoordinator, ExternalDelivery, ExternalError, ExternalInspection,
+    ExternalProposal, ExternalReport, ExternalWork, HostResolution, JobLookup, JobState,
+    JournalAdapter, LeavePolicy, MemoryJournal, ObligationRecord, ProposalExclusion, ProposalItem,
+    ProposalOptions, ReconcileIssue, ResourceEstimate, SubmissionUpdate, SubmitReply,
 };
 pub use graph::{
     ComputationNode, DefinitionSummary, DependencyGraph, EdgeSummary, GraphBuilder,
@@ -124,10 +134,10 @@ pub use graph::{
     NodeSummary, PortBinding, PortSummary, TypedNodeRef,
 };
 pub use id::{
-    ArtifactId, AttemptId, ComputationKey, ComputationKind, ContentDigest, Digest,
-    EquivalenceDigest, Generation, NodeId, PlanId, PoolId, PortName, PrefetchId, RequestId,
-    Revision, Selection, SemanticVersion, SessionEpoch, SubscriptionId, TargetId, TransientScopeId,
-    WorkspaceId,
+    ArtifactId, AttemptId, BackendId, ComputationKey, ComputationKind, ContentDigest, Digest,
+    EquivalenceDigest, ExecutionProfile, Generation, NodeId, PlanId, PoolId, PortName, PrefetchId,
+    ProposalId, RemoteJobId, RequestId, Revision, Selection, SemanticVersion, SessionEpoch,
+    SubmissionId, SubscriptionId, TargetId, TransientScopeId, WorkspaceId,
 };
 pub use input::{FailureInfo, InputSnapshot, InputState, InputStateKind, UnavailabilityReason};
 pub use policy::{
