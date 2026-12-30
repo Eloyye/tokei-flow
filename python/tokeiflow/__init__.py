@@ -7,7 +7,7 @@ import inspect
 import math
 import sys
 import weakref
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 if TYPE_CHECKING:
@@ -27,6 +27,8 @@ from ._native import (
     GraphError,
     IdentityError,
     NodePolicy,
+    PoolConfig,
+    PrefetchReceipt,
     QueueSaturatedError,
     RequestCancelledError,
     RequestTimeoutError,
@@ -37,6 +39,7 @@ from ._native import (
     TemporalPlan,
     TemporaryFailure,
     TokeiFlowError,
+    TransientScopeClosedError,
     is_cancelled,
     report_progress,
 )
@@ -56,6 +59,8 @@ __all__ = [
     "GraphError",
     "IdentityError",
     "NodePolicy",
+    "PoolConfig",
+    "PrefetchReceipt",
     "QueueSaturatedError",
     "RequestCancelledError",
     "RequestHandle",
@@ -68,6 +73,8 @@ __all__ = [
     "TemporalPlan",
     "TemporaryFailure",
     "TokeiFlowError",
+    "TransientScope",
+    "TransientScopeClosedError",
     "failed",
     "is_cancelled",
     "pending",
@@ -84,6 +91,7 @@ _Version = tuple[int, int, int]
 _Cache = bool | Literal["disabled", "memory", "persistent", "combined"]
 _Force = Literal["none", "target", "subgraph"]
 _ReadMode = Literal["strict", "preview"]
+_Priority = Literal["background", "normal", "high", "critical"]
 _TYPES = {
     bool: "bool",
     int: "int",
@@ -248,8 +256,12 @@ class GraphBuilder:
         manual_clock: bool = False,
         storage: Storage | None = None,
         memory_budget: int | None = None,
+        pools: Mapping[str, PoolConfig] | None = None,
+        fairness_aging_steps: int = 4,
+        max_speculative_in_flight: int = 2,
+        max_speculative_queued: int = 64,
     ) -> Coordinator:
-        """Validate the graph and build an authoritative interactive Coordinator (M3)."""
+        """Validate the graph and build an authoritative interactive Coordinator (M3–M6)."""
         try:
             holder = _FunctionsHolder(self._functions)
             native = self._builder.build_coordinator(
@@ -264,6 +276,10 @@ class GraphBuilder:
                 manual_clock,
                 storage,
                 memory_budget,
+                dict(pools) if pools is not None else None,
+                fairness_aging_steps,
+                max_speculative_in_flight,
+                max_speculative_queued,
             )
             return Coordinator(native, holder)
         finally:
@@ -338,6 +354,10 @@ class RequestHandle:
         """Block until the request finishes (releasing the GIL) and return its snapshot."""
         return self._native.result(_timeout_ms(timeout))
 
+    def set_priority(self, priority: _Priority) -> bool:
+        """Dynamically update this request's scheduling priority while active (M6)."""
+        return self._native.set_priority(priority)
+
     def cancel(self) -> bool:
         """Cancel this request without affecting other consumers sharing compatible work."""
         return self._native.cancel()
@@ -387,6 +407,10 @@ class Subscription:
     @property
     def mode(self) -> str:
         return self._native.mode
+
+    def set_priority(self, priority: _Priority) -> None:
+        """Dynamically update this subscription's scheduling priority (M6)."""
+        self._native.set_priority(priority)
 
     def snapshot(self) -> TargetSnapshot:
         """Return an instant, side-effect-free snapshot (also used to recover after event lag)."""
@@ -450,8 +474,100 @@ class Subscription:
         return event
 
 
+class TransientScope:
+    """Isolated transient preview scope for temporary input overrides / scrubbing (M6).
+
+    Overrides and outputs stay isolated from committed inputs, authoritative catalog entries,
+    and persistent storage until ``commit()`` is called. Exiting a ``with`` / ``async with``
+    block automatically calls ``discard()`` if the scope is still open.
+    """
+
+    def __init__(self, native: _native.NativeTransientScope, coordinator: Coordinator) -> None:
+        self._native = native
+        self._coordinator = coordinator
+
+    @property
+    def id(self) -> int:
+        return self._native.id
+
+    @property
+    def revision(self) -> int:
+        return self._native.revision
+
+    def is_closed(self) -> bool:
+        return self._native.is_closed()
+
+    def overrides(self) -> dict[str, str]:
+        """Return a mapping of currently overridden input nodes to their state kinds."""
+        return self._native.overrides()
+
+    def set_input(self, node: str, value: Any) -> int:
+        """Layer a temporary input override onto this scope without mutating committed inputs."""
+        return self._native.set_input(node, _state(value))
+
+    def clear_override(self, node: str) -> int:
+        """Remove a temporary input override so node falls back to its committed state."""
+        return self._native.clear_override(node)
+
+    def status(self, target: str, *, mode: _ReadMode = "strict") -> TargetSnapshot:
+        """Side-effect-free instant status snapshot within this transient scope."""
+        return self._native.status(target, mode)
+
+    def request(
+        self,
+        target: str,
+        *,
+        mode: _ReadMode = "strict",
+        force: _Force = "none",
+        trigger_manual: bool = False,
+        priority: _Priority | None = None,
+        timeout: float | None = None,
+    ) -> TargetSnapshot:
+        """Issue a synchronous blocking request within this transient scope."""
+        return self._native.request(
+            target, mode, force, trigger_manual, priority, _timeout_ms(timeout)
+        )
+
+    def request_async(
+        self,
+        target: str,
+        *,
+        mode: _ReadMode = "strict",
+        force: _Force = "none",
+        trigger_manual: bool = False,
+        priority: _Priority | None = None,
+    ) -> RequestHandle:
+        """Issue a non-blocking awaitable request within this transient scope."""
+        return RequestHandle(
+            self._native.request_async(target, mode, force, trigger_manual, priority),
+            self._coordinator,
+        )
+
+    def commit(self) -> int:
+        """Atomically promote all overrides to committed inputs, closing this scope."""
+        return self._native.commit()
+
+    def discard(self) -> None:
+        """Discard all overrides and cancel active transient attempts in this scope."""
+        self._native.discard()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.discard()
+
+    async def __aenter__(self) -> Self:
+        return self
+
+    async def __aexit__(self, *args: object) -> None:
+        self.discard()
+
+
 class Coordinator:
-    """Authoritative interactive coordinator with concurrent workers, previews and subscriptions."""
+    """Authoritative interactive coordinator with concurrent workers, pools, priorities,
+    transient preview scopes, bounded speculative prefetch, and subscriptions (M3–M6).
+    """
 
     def __init__(self, native: _native.NativeCoordinator, holder: _FunctionsHolder) -> None:
         self._native = native
@@ -487,10 +603,13 @@ class Coordinator:
         mode: _ReadMode = "strict",
         force: _Force = "none",
         trigger_manual: bool = False,
+        priority: _Priority | None = None,
         timeout: float | None = None,
     ) -> TargetSnapshot:
         """Issue a synchronous blocking request (releasing the GIL while workers run)."""
-        return self._native.request(target, mode, force, trigger_manual, _timeout_ms(timeout))
+        return self._native.request(
+            target, mode, force, trigger_manual, priority, _timeout_ms(timeout)
+        )
 
     def request_async(
         self,
@@ -499,16 +618,63 @@ class Coordinator:
         mode: _ReadMode = "strict",
         force: _Force = "none",
         trigger_manual: bool = False,
+        priority: _Priority | None = None,
     ) -> RequestHandle:
         """Issue a non-blocking request returning an awaitable RequestHandle."""
         return RequestHandle(
-            self._native.request_async(target, mode, force, trigger_manual),
+            self._native.request_async(target, mode, force, trigger_manual, priority),
             self,
         )
 
-    def subscribe(self, target: str, *, mode: _ReadMode = "strict") -> Subscription:
+    def subscribe(
+        self,
+        target: str,
+        *,
+        mode: _ReadMode = "strict",
+        priority: _Priority | None = None,
+    ) -> Subscription:
         """Register a reactive Subscription for target under mode ('strict' or 'preview')."""
-        return Subscription(self._native.subscribe(target, mode), self)
+        return Subscription(self._native.subscribe(target, mode, priority), self)
+
+    def set_target_priority(self, target: str, priority: _Priority) -> None:
+        """Dynamically raise or lower the demand priority of target (M6)."""
+        self._native.set_target_priority(target, priority)
+
+    def clear_target_priority(self, target: str) -> str | None:
+        """Clear any dynamic priority override on target, returning the previous override."""
+        return self._native.clear_target_priority(target)
+
+    def target_priority(self, target: str) -> str:
+        """Return the effective demand priority of target."""
+        return self._native.target_priority(target)
+
+    def begin_transient_scope(self) -> TransientScope:
+        """Open an isolated TransientScope for temporary scrubbing overrides (M6)."""
+        return TransientScope(self._native.begin_transient_scope(), self)
+
+    def prefetch(self, target: str) -> PrefetchReceipt:
+        """Request bounded speculative background prefetch for an opt-in target (M6)."""
+        return self._native.prefetch(target)
+
+    def set_prefetch_window(self, targets: Iterable[str]) -> list[PrefetchReceipt]:
+        """Declaratively replace the active speculative prefetch window (M6)."""
+        return self._native.set_prefetch_window(list(targets))
+
+    def cancel_speculative_for(self, target: str) -> int:
+        """Cancel active purely-speculative prefetches for target (leaves real demand intact)."""
+        return self._native.cancel_speculative_for(target)
+
+    def cancel_all_speculative(self) -> int:
+        """Cancel all active purely-speculative prefetches (leaves real demand intact)."""
+        return self._native.cancel_all_speculative()
+
+    def inspect_scheduler(self) -> dict[str, Any]:
+        """Return structured inspection metadata for M6 pools, budgets, and priorities."""
+        return self._native.inspect_scheduler()
+
+    def active_transient_scope_count(self) -> int:
+        """Return the number of currently open transient preview scopes."""
+        return self._native.active_transient_scope_count()
 
     def trigger(self, target: str) -> RequestHandle:
         """Explicitly trigger execution for a Manual or OnDemand target."""

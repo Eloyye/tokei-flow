@@ -5,6 +5,7 @@
 //! without holding coordinator state across blocking I/O, algorithm execution, or
 //! application callbacks (RFC 0001 §5, Q66).
 
+mod scheduling;
 mod state;
 mod types;
 
@@ -25,11 +26,11 @@ use crate::executor::{ExecutionAdapter, ThreadPoolExecutor};
 use crate::explain::{EvalOptions, ForceMode, Plan};
 use crate::graph::{DependencyGraph, GraphInspection, GraphNode, PortBinding, TypedNodeRef};
 use crate::id::{
-    ArtifactId, AttemptId, ComputationKey, Generation, NodeId, PortName, RequestId, Revision,
-    SessionEpoch, SubscriptionId, WorkspaceId,
+    ArtifactId, AttemptId, ComputationKey, Generation, NodeId, PoolId, PortName, PrefetchId,
+    RequestId, Revision, SessionEpoch, SubscriptionId, TransientScopeId, WorkspaceId,
 };
-use crate::input::{FailureInfo, InputSnapshot, InputState, UnavailabilityReason};
-use crate::policy::{CoordinatorConfig, ExecutionPolicy, ReadMode};
+use crate::input::{FailureInfo, InputSnapshot, InputState, InputStateKind, UnavailabilityReason};
+use crate::policy::{CoordinatorConfig, ExecutionPolicy, Priority, ReadMode};
 use crate::preview::PreviewCacheInspection;
 use crate::value::{FlowValue, ValueEnvelope};
 
@@ -41,17 +42,44 @@ use state::{
 
 pub use types::{
     ActualInputRef, CleanVerification, CoordinatorEvent, DesiredInput, EventKind, Freshness,
-    ProvisionalInfo, ProvisionalReason, RequestOptions, StrictReadStatus, TargetSnapshot,
-    TargetSnapshotMetadata, WorkStatus,
+    PoolInspection, PrefetchStatus, ProvisionalInfo, ProvisionalReason, RequestOptions,
+    SchedulerInspection, StrictReadStatus, TargetSnapshot, TargetSnapshotMetadata, WorkStatus,
 };
 
-/// Authoritative interactive computation coordinator (M3).
+/// Authoritative interactive computation coordinator (M3–M6).
 ///
 /// Cheaply `Clone`-able (`Arc`-backed) and `Send + Sync` so multiple UI threads,
 /// background workers, and async tasks can share one authoritative coordinator.
 #[derive(Clone, Debug)]
 pub struct Coordinator {
     inner: Arc<CoordinatorInner>,
+}
+
+fn build_thread_pool_executors(
+    config: &CoordinatorConfig,
+) -> (
+    Arc<dyn ExecutionAdapter>,
+    BTreeMap<PoolId, Arc<dyn ExecutionAdapter>>,
+) {
+    let resolved = config.resolved_pools();
+    let default_id = PoolId::default();
+    let default_threads = resolved
+        .get(&default_id)
+        .map_or(config.max_concurrency, |p| p.max_concurrency);
+    let default_executor: Arc<dyn ExecutionAdapter> =
+        Arc::new(ThreadPoolExecutor::new(default_threads));
+    let mut pool_executors: BTreeMap<PoolId, Arc<dyn ExecutionAdapter>> = BTreeMap::new();
+    for (pool_id, pool_cfg) in resolved {
+        if pool_id == default_id {
+            pool_executors.insert(pool_id, Arc::clone(&default_executor));
+        } else {
+            pool_executors.insert(
+                pool_id,
+                Arc::new(ThreadPoolExecutor::new(pool_cfg.max_concurrency)),
+            );
+        }
+    }
+    (default_executor, pool_executors)
 }
 
 impl Coordinator {
@@ -61,24 +89,25 @@ impl Coordinator {
         Self::with_config(graph, CoordinatorConfig::default())
     }
 
-    /// Construct a [`Coordinator`] with explicit [`CoordinatorConfig`], a built-in
-    /// [`ThreadPoolExecutor`] sized to `config.max_concurrency`, and [`SystemClock`].
+    /// Construct a [`Coordinator`] with explicit [`CoordinatorConfig`], dedicated built-in
+    /// [`ThreadPoolExecutor`]s per configured pool, and [`SystemClock`].
     pub fn with_config(
         graph: DependencyGraph,
         config: CoordinatorConfig,
     ) -> Result<Self, CoordinatorError> {
         config.validate()?;
-        let executor = Arc::new(ThreadPoolExecutor::new(config.max_concurrency));
-        Self::with_adapters(
+        let (default_executor, pool_executors) = build_thread_pool_executors(&config);
+        Self::with_pool_adapters(
             graph,
             Catalog::new(),
             config,
-            executor,
+            default_executor,
+            pool_executors,
             Arc::new(SystemClock::new()),
         )
     }
 
-    /// Use the default executor and clock with a durable result store.
+    /// Use dedicated built-in pool executors and [`SystemClock`] with a durable result store.
     #[cfg(feature = "storage")]
     pub fn with_storage(
         graph: DependencyGraph,
@@ -86,18 +115,22 @@ impl Coordinator {
         storage: crate::Storage,
     ) -> Result<Self, CoordinatorError> {
         config.validate()?;
-        let executor = Arc::new(ThreadPoolExecutor::new(config.max_concurrency));
-        Self::with_adapters(
+        let (default_executor, pool_executors) = build_thread_pool_executors(&config);
+        Self::with_pool_adapters(
             graph,
             Catalog::with_storage(storage),
             config,
-            executor,
+            default_executor,
+            pool_executors,
             Arc::new(SystemClock::new()),
         )
     }
 
     /// Construct a [`Coordinator`] carrying over an existing [`Catalog`] and using custom
     /// host-supplied [`ExecutionAdapter`] and [`Clock`] implementations.
+    ///
+    /// Per-pool concurrency, queues, priorities, and speculative caps declared in `config`
+    /// are still enforced independently by the coordinator even when all pools share `executor`.
     pub fn with_adapters(
         graph: DependencyGraph,
         catalog: Catalog,
@@ -105,11 +138,34 @@ impl Coordinator {
         executor: Arc<dyn ExecutionAdapter>,
         clock: Arc<dyn Clock>,
     ) -> Result<Self, CoordinatorError> {
+        Self::with_pool_adapters(graph, catalog, config, executor, BTreeMap::new(), clock)
+    }
+
+    /// Construct a [`Coordinator`] with explicit per-pool [`ExecutionAdapter`] overrides (M6, Q43).
+    ///
+    /// Any configured pool without an explicit entry in `pool_executors` routes to `default_executor`.
+    pub fn with_pool_adapters(
+        graph: DependencyGraph,
+        catalog: Catalog,
+        config: CoordinatorConfig,
+        default_executor: Arc<dyn ExecutionAdapter>,
+        pool_executors: BTreeMap<PoolId, Arc<dyn ExecutionAdapter>>,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, CoordinatorError> {
+        let resolved = config.resolved_pools();
+        for pool_id in pool_executors.keys() {
+            if !resolved.contains_key(pool_id) {
+                return Err(CoordinatorError::InvalidConfig {
+                    message: format!("pool executor provided for undeclared pool '{pool_id}'"),
+                });
+            }
+        }
         let state = CoordinatorState::new(graph, catalog, config)?;
         Ok(Self {
             inner: Arc::new(CoordinatorInner {
                 state: Mutex::new(state),
-                executor,
+                executor: default_executor,
+                pool_executors,
                 clock,
                 timer_ctrl: Arc::new((
                     Mutex::new(TimerControl {
@@ -384,6 +440,8 @@ impl Coordinator {
                 generation,
                 force: options.force,
                 trigger_manual: options.trigger_manual,
+                priority: options.priority,
+                transient_scope: None,
                 slot: Arc::clone(&slot),
             },
         );
@@ -516,6 +574,17 @@ impl Coordinator {
         target: impl Into<NodeId>,
         mode: ReadMode,
     ) -> Result<Subscription, CoordinatorError> {
+        self.subscribe_with(target, mode, None)
+    }
+
+    /// Register a reactive [`Subscription`] on `target` under `mode` with an optional
+    /// initial [`Priority`] override (M6, Q40).
+    pub fn subscribe_with(
+        &self,
+        target: impl Into<NodeId>,
+        mode: ReadMode,
+        priority: Option<Priority>,
+    ) -> Result<Subscription, CoordinatorError> {
         let node_id = target.into();
         let now = self.inner.clock.now();
         let (sub, actions) = {
@@ -542,6 +611,7 @@ impl Coordinator {
                     id: sub_id,
                     target: node_id.clone(),
                     mode,
+                    priority,
                     inbox: Arc::clone(&inbox),
                 },
             );
@@ -888,6 +958,234 @@ impl Coordinator {
             .inspect_provenance(node)
     }
 
+    /// Structured inspection snapshot of the M6 pool scheduler, fairness, transient scopes,
+    /// and speculative prefetch budgets (Q40, Q41, Q43).
+    pub fn inspect_scheduler(&self) -> SchedulerInspection {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inspect_scheduler()
+    }
+
+    /// Number of currently open isolated [`TransientScope`]s.
+    pub fn active_transient_scope_count(&self) -> usize {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .transient_scopes
+            .values()
+            .filter(|s| !s.closed)
+            .count()
+    }
+
+    /// Dynamically set (raise or lower) the demand [`Priority`] of `target` (M6, Q40).
+    ///
+    /// Immediately re-evaluates queued work across pools so higher-priority targets and
+    /// their queued upstream dependencies inherit the updated urgency.
+    pub fn set_target_priority(
+        &self,
+        target: impl Into<NodeId>,
+        priority: Priority,
+    ) -> Result<(), CoordinatorError> {
+        let node_id = target.into();
+        let actions = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.shutdown {
+                return Err(CoordinatorError::Shutdown);
+            }
+            if st.engine.graph().node(&node_id).is_none() {
+                return Err(CoordinatorError::Eval(EvalError::UnknownNode {
+                    node: node_id,
+                }));
+            }
+            st.target_priorities.insert(node_id, priority);
+            let mut actions = Vec::new();
+            st.pump_all_pools(&mut actions);
+            actions
+        };
+        self.inner.flush_actions(actions);
+        Ok(())
+    }
+
+    /// Clear any dynamic priority override on `target`, reverting to its configured
+    /// [`crate::NodePolicy::priority`].
+    pub fn clear_target_priority(
+        &self,
+        target: impl Into<NodeId>,
+    ) -> Result<Option<Priority>, CoordinatorError> {
+        let node_id = target.into();
+        let (prev, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if st.shutdown {
+                return Err(CoordinatorError::Shutdown);
+            }
+            if st.engine.graph().node(&node_id).is_none() {
+                return Err(CoordinatorError::Eval(EvalError::UnknownNode {
+                    node: node_id,
+                }));
+            }
+            let prev = st.target_priorities.remove(&node_id);
+            let mut actions = Vec::new();
+            st.pump_all_pools(&mut actions);
+            (prev, actions)
+        };
+        self.inner.flush_actions(actions);
+        Ok(prev)
+    }
+
+    /// Return the effective demand [`Priority`] of `target` (dynamic override if set,
+    /// otherwise its [`crate::NodePolicy::priority`]).
+    pub fn target_priority(&self, target: impl Into<NodeId>) -> Result<Priority, CoordinatorError> {
+        let node_id = target.into();
+        let st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.engine.graph().node(&node_id).is_none() {
+            return Err(CoordinatorError::Eval(EvalError::UnknownNode {
+                node: node_id,
+            }));
+        }
+        Ok(st.effective_target_priority(&node_id))
+    }
+
+    /// Open a new isolated [`TransientScope`] for temporary input overrides / scrubbing
+    /// previews (M6, Q37, A17).
+    ///
+    /// Overrides and transient preview outputs NEVER mutate committed snapshots, committed
+    /// bindings, the authoritative [`Catalog`], or persistent storage until [`TransientScope::commit`]
+    /// is explicitly called by the host. Dropping the handle automatically discards it.
+    pub fn begin_transient_scope(&self) -> Result<TransientScope, CoordinatorError> {
+        let scope_id = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            st.begin_transient_scope_locked()?
+        };
+        Ok(TransientScope {
+            id: scope_id,
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Request bounded speculative background prefetch for `target` (M6, Q41, A17).
+    ///
+    /// Respects opt-in [`crate::NodePolicy::allow_speculative`], denies `Manual` and
+    /// non-memory-cached nodes, never writes to persistent storage while purely speculative,
+    /// stays strictly below interactive demand, and coalesces/promotes transparently when
+    /// real demand arrives.
+    pub fn prefetch(&self, target: impl Into<NodeId>) -> Result<PrefetchReceipt, CoordinatorError> {
+        let node_id = target.into();
+        let now = self.inner.clock.now();
+        let (receipt, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            let (id, initial_status, attempt_id) =
+                st.prefetch_target_locked(&node_id, now, &self.inner, &mut actions)?;
+            let receipt = PrefetchReceipt {
+                id,
+                target: node_id,
+                initial_status,
+                attempt_id,
+                inner: Arc::clone(&self.inner),
+            };
+            (receipt, actions)
+        };
+        self.inner.flush_actions(actions);
+        Ok(receipt)
+    }
+
+    /// Declaratively replace the active speculative prefetch window (M6, Q41).
+    ///
+    /// Cancels active speculative prefetches outside `targets` (leaving promoted/real demand
+    /// untouched), preserves overlapping active prefetches without thrashing, and admits
+    /// newly added window targets within speculative budgets.
+    pub fn set_prefetch_window<I, T>(
+        &self,
+        targets: I,
+    ) -> Result<Vec<PrefetchReceipt>, CoordinatorError>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<NodeId>,
+    {
+        let target_ids: Vec<NodeId> = targets.into_iter().map(Into::into).collect();
+        let now = self.inner.clock.now();
+        let (receipts, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            let raw = st.set_prefetch_window_locked(&target_ids, now, &self.inner, &mut actions)?;
+            let receipts = raw
+                .into_iter()
+                .map(|(id, target, initial_status, attempt_id)| PrefetchReceipt {
+                    id,
+                    target,
+                    initial_status,
+                    attempt_id,
+                    inner: Arc::clone(&self.inner),
+                })
+                .collect();
+            (receipts, actions)
+        };
+        self.inner.flush_actions(actions);
+        Ok(receipts)
+    }
+
+    /// Cancel all active purely-speculative prefetches associated with `target`
+    /// (leaves promoted and interactive demand untouched).
+    pub fn cancel_speculative_for(&self, target: impl Into<NodeId>) -> usize {
+        let node_id = target.into();
+        let (count, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            let count = st.cancel_speculative_for_target_locked(&node_id, &mut actions);
+            (count, actions)
+        };
+        self.inner.flush_actions(actions);
+        count
+    }
+
+    /// Cancel all active purely-speculative prefetches across all targets
+    /// (leaves promoted and interactive demand untouched).
+    pub fn cancel_all_speculative(&self) -> usize {
+        let (count, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            let count = st.cancel_all_speculative_locked(&mut actions);
+            (count, actions)
+        };
+        self.inner.flush_actions(actions);
+        count
+    }
+
     /// Number of currently active (queued + running) attempts.
     pub fn active_attempt_count(&self) -> usize {
         self.inner
@@ -909,12 +1207,12 @@ impl Coordinator {
     }
 
     /// Gracefully shut down the coordinator, cancelling in-flight attempts, closing
-    /// subscriptions, stopping timers, and shutting down the host executor.
+    /// subscriptions, stopping timers, and shutting down all host pool executors.
     pub fn shutdown(&self) {
         let actions = self.mark_shutdown_locked();
         self.inner.flush_actions(actions);
         self.inner.stop_timer_thread();
-        self.inner.executor.shutdown();
+        self.inner.shutdown_executors();
     }
 
     /// Signal shutdown without joining background worker or timer threads.
@@ -925,7 +1223,7 @@ impl Coordinator {
         let actions = self.mark_shutdown_locked();
         self.inner.flush_actions(actions);
         self.inner.detach_timer_thread();
-        self.inner.executor.detach_shutdown();
+        self.inner.detach_shutdown_executors();
     }
 
     fn mark_shutdown_locked(&self) -> Vec<OutboundAction> {
@@ -943,8 +1241,23 @@ impl Coordinator {
             att.authority = AttemptAuthority::Cancelled;
             actions.push(OutboundAction::CancelToken(att.cancellation.clone()));
         }
-        st.ready_queue.clear();
+        for pool in st.pools.values_mut() {
+            pool.ready_queue.clear();
+        }
+        st.speculative_queued_count = 0;
         st.in_flight_by_key.clear();
+        for scope in st.transient_scopes.values_mut() {
+            scope.closed = true;
+            scope.overrides.clear();
+            scope.last_results.clear();
+            scope.latest_only_pending.clear();
+        }
+        st.transient_scopes.clear();
+        for pf in st.prefetches.values_mut() {
+            if !pf.status.is_terminal() {
+                pf.status = PrefetchStatus::Cancelled;
+            }
+        }
         for (_, req) in std::mem::take(&mut st.requests) {
             actions.push(OutboundAction::resolve_request(
                 req.slot,
@@ -1126,6 +1439,29 @@ impl RequestHandle {
         }
     }
 
+    /// Dynamically update the scheduling [`Priority`] of this in-flight request (M6, Q40).
+    ///
+    /// Returns `true` if the request was still active and its priority was updated.
+    pub fn set_priority(&self, priority: Priority) -> bool {
+        let (updated, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            if let Some(req) = st.requests.get_mut(&self.id) {
+                req.priority = Some(priority);
+                st.pump_all_pools(&mut actions);
+                (true, actions)
+            } else {
+                (false, actions)
+            }
+        };
+        self.inner.flush_actions(actions);
+        updated
+    }
+
     /// Cancel/detach this request.
     ///
     /// Leaves other consumers sharing the same attempt active; applies the target's
@@ -1205,6 +1541,24 @@ impl Subscription {
     /// Configured [`ReadMode`] for this subscription.
     pub const fn read_mode(&self) -> ReadMode {
         self.mode
+    }
+
+    /// Dynamically update the scheduling [`Priority`] of this subscription (M6, Q40).
+    pub fn set_priority(&self, priority: Priority) {
+        let actions = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            if let Some(sub) = st.subscriptions.get_mut(&self.id) {
+                sub.priority = Some(priority);
+                st.pump_all_pools(&mut actions);
+            }
+            actions
+        };
+        self.inner.flush_actions(actions);
     }
 
     /// Instant, side-effect-free snapshot of the target's current state (also used for recovery
@@ -1365,6 +1719,347 @@ impl Future for NextEventFuture {
         }
         guard.waker = Some(cx.waker().clone());
         Poll::Pending
+    }
+}
+
+/// Isolated transient preview scope layering temporary input overrides over committed state
+/// (M6, Q37, A17).
+///
+/// Overrides and transient preview outputs NEVER mutate committed snapshots, committed
+/// bindings, the authoritative [`Catalog`], or persistent storage. The host explicitly owns
+/// [`Self::commit`] vs [`Self::discard`]; dropping an open scope automatically discards it.
+#[derive(Debug)]
+pub struct TransientScope {
+    id: TransientScopeId,
+    inner: Arc<CoordinatorInner>,
+}
+
+impl TransientScope {
+    /// Unique identifier for this transient preview scope.
+    pub const fn id(&self) -> TransientScopeId {
+        self.id
+    }
+
+    /// Current scope-local monotonic revision (advances on each transient override change).
+    pub fn revision(&self) -> Result<Revision, CoordinatorError> {
+        let st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if st.shutdown {
+            return Err(CoordinatorError::Shutdown);
+        }
+        let Some(scope) = st.transient_scopes.get(&self.id).filter(|s| !s.closed) else {
+            return Err(CoordinatorError::TransientScopeClosed { scope_id: self.id });
+        };
+        Ok(scope.revision)
+    }
+
+    /// Returns `true` if this scope has been committed, discarded, or closed by shutdown.
+    pub fn is_closed(&self) -> bool {
+        let st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.shutdown || st.transient_scopes.get(&self.id).is_none_or(|s| s.closed)
+    }
+
+    /// Inspect currently layered input overrides in this scope.
+    pub fn overrides(&self) -> Result<BTreeMap<NodeId, InputStateKind>, CoordinatorError> {
+        let st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.transient_overrides_locked(self.id)
+    }
+
+    /// Layer a temporary typed input override onto this transient scope without mutating
+    /// committed inputs.
+    pub fn set_input<T: FlowValue>(
+        &self,
+        node: impl Into<NodeId>,
+        value: T,
+    ) -> Result<Revision, CoordinatorError> {
+        let env = ValueEnvelope::new(value).map_err(EvalError::from)?;
+        self.set_input_state(node, InputState::Available(env))
+    }
+
+    /// Layer a temporary typed input override via [`TypedNodeRef<T>`].
+    pub fn set_typed_input<T: FlowValue>(
+        &self,
+        node: &TypedNodeRef<T>,
+        value: T,
+    ) -> Result<Revision, CoordinatorError> {
+        self.set_input(node.id().clone(), value)
+    }
+
+    /// Layer [`InputState::IntentionallyAbsent`] onto this transient scope.
+    pub fn set_input_absent(&self, node: impl Into<NodeId>) -> Result<Revision, CoordinatorError> {
+        self.set_input_state(node, InputState::IntentionallyAbsent)
+    }
+
+    /// Layer [`InputState::Unavailable`] onto this transient scope.
+    pub fn set_input_unavailable(
+        &self,
+        node: impl Into<NodeId>,
+        reason: UnavailabilityReason,
+    ) -> Result<Revision, CoordinatorError> {
+        self.set_input_state(node, InputState::Unavailable(reason))
+    }
+
+    /// Layer [`InputState::Failed`] onto this transient scope.
+    pub fn set_input_failed(
+        &self,
+        node: impl Into<NodeId>,
+        failure: FailureInfo,
+    ) -> Result<Revision, CoordinatorError> {
+        self.set_input_state(node, InputState::Failed(failure))
+    }
+
+    /// Layer any [`InputState<ValueEnvelope>`] override onto this transient scope.
+    pub fn set_input_state(
+        &self,
+        node: impl Into<NodeId>,
+        state: InputState<ValueEnvelope>,
+    ) -> Result<Revision, CoordinatorError> {
+        let node_id = node.into();
+        let (result, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            let res = st.transient_set_input_locked(self.id, &node_id, state, &mut actions);
+            (res, actions)
+        };
+        self.inner.flush_actions(actions);
+        result
+    }
+
+    /// Remove a temporary override from this scope, reverting `node` to its committed value.
+    pub fn clear_override(&self, node: impl Into<NodeId>) -> Result<Revision, CoordinatorError> {
+        let node_id = node.into();
+        let (result, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            let res = st.transient_clear_override_locked(self.id, &node_id, &mut actions);
+            (res, actions)
+        };
+        self.inner.flush_actions(actions);
+        result
+    }
+
+    /// Side-effect-free instant status inspection of `target` within this transient scope.
+    pub fn status(
+        &self,
+        target: impl Into<NodeId>,
+        mode: ReadMode,
+    ) -> Result<TargetSnapshot, CoordinatorError> {
+        let node_id = target.into();
+        let now = self.inner.clock.now();
+        let st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.transient_status_locked(self.id, &node_id, mode, now)
+    }
+
+    /// Issue a synchronous blocking request against this transient scope.
+    ///
+    /// Any output depending on a transient override is returned with
+    /// [`Freshness::Provisional`], [`ProvisionalReason::TransientOverride`], and
+    /// `transient_scope = Some(self.id())`, and NEVER writes to authoritative [`Catalog`]
+    /// or persistent storage.
+    pub fn request(
+        &self,
+        target: impl Into<NodeId>,
+        mode: ReadMode,
+    ) -> Result<TargetSnapshot, CoordinatorError> {
+        let opts = match mode {
+            ReadMode::Strict => RequestOptions::strict(),
+            ReadMode::Preview => RequestOptions::preview(),
+        };
+        self.request_with(target, opts)
+    }
+
+    /// Issue a synchronous blocking request against this transient scope with explicit options.
+    pub fn request_with(
+        &self,
+        target: impl Into<NodeId>,
+        options: RequestOptions,
+    ) -> Result<TargetSnapshot, CoordinatorError> {
+        self.request_async_with(target, options)?.wait()
+    }
+
+    /// Issue an asynchronous request against this transient scope.
+    pub fn request_async(
+        &self,
+        target: impl Into<NodeId>,
+        mode: ReadMode,
+    ) -> Result<RequestHandle, CoordinatorError> {
+        let opts = match mode {
+            ReadMode::Strict => RequestOptions::strict(),
+            ReadMode::Preview => RequestOptions::preview(),
+        };
+        self.request_async_with(target, opts)
+    }
+
+    /// Issue an asynchronous request against this transient scope with explicit options.
+    pub fn request_async_with(
+        &self,
+        target: impl Into<NodeId>,
+        options: RequestOptions,
+    ) -> Result<RequestHandle, CoordinatorError> {
+        let node_id = target.into();
+        let now = self.inner.clock.now();
+        let (result, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            let res = st.transient_begin_request_locked(
+                self.id,
+                &node_id,
+                options,
+                now,
+                &self.inner,
+                &mut actions,
+            );
+            (res, actions)
+        };
+        self.inner.flush_actions(actions);
+        let (req_id, slot) = result?;
+        Ok(RequestHandle {
+            id: req_id,
+            target: node_id,
+            mode: options.mode,
+            slot,
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
+    /// Atomically promote all layered overrides in this scope into the committed coordinator
+    /// input snapshot, closing the scope and notifying affected subscribers (Q37).
+    pub fn commit(&self) -> Result<Revision, CoordinatorError> {
+        let now = self.inner.clock.now();
+        let (result, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            let res = st.transient_commit_locked(self.id, now, &self.inner, &mut actions);
+            (res, actions)
+        };
+        self.inner.flush_actions(actions);
+        result
+    }
+
+    /// Discard all layered overrides and cancel any in-flight transient attempts in this scope,
+    /// leaving committed inputs, catalog, and persistent storage completely untouched (Q37).
+    pub fn discard(&self) {
+        let actions = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            st.transient_discard_locked(self.id, &mut actions);
+            actions
+        };
+        self.inner.flush_actions(actions);
+    }
+}
+
+impl Drop for TransientScope {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+/// Receipt tracking a bounded speculative prefetch request (M6, Q41, A17).
+///
+/// Dropping a receipt does **not** cancel its prefetch, allowing fire-and-forget warming
+/// and declarative window updates via [`Coordinator::set_prefetch_window`].
+#[derive(Clone, Debug)]
+pub struct PrefetchReceipt {
+    id: PrefetchId,
+    target: NodeId,
+    initial_status: PrefetchStatus,
+    attempt_id: Option<AttemptId>,
+    inner: Arc<CoordinatorInner>,
+}
+
+impl PrefetchReceipt {
+    /// Unique identifier for this prefetch receipt.
+    pub const fn id(&self) -> PrefetchId {
+        self.id
+    }
+
+    /// Target node requested for speculative prefetch.
+    pub fn target(&self) -> &NodeId {
+        &self.target
+    }
+
+    /// Initial [`PrefetchStatus`] observed at admission time.
+    pub const fn initial_status(&self) -> PrefetchStatus {
+        self.initial_status
+    }
+
+    /// Live [`PrefetchStatus`] of this prefetch (admitted, coalesced, promoted, completed,
+    /// cancelled, or skipped).
+    pub fn status(&self) -> PrefetchStatus {
+        let st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.prefetches
+            .get(&self.id)
+            .map_or(self.initial_status, |pf| pf.status)
+    }
+
+    /// Associated [`AttemptId`], if speculative execution was admitted or coalesced.
+    pub fn attempt_id(&self) -> Option<AttemptId> {
+        let st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.prefetches
+            .get(&self.id)
+            .map_or(self.attempt_id, |pf| pf.attempt_id)
+    }
+
+    /// Cancel this speculative prefetch if still active (leaves promoted demand untouched).
+    ///
+    /// Returns `true` if the prefetch was still active and transitioned to cancelled.
+    pub fn cancel(&self) -> bool {
+        let (cancelled, actions) = {
+            let mut st = self
+                .inner
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut actions = Vec::new();
+            let cancelled = st.cancel_prefetch_locked(self.id, &mut actions);
+            (cancelled, actions)
+        };
+        self.inner.flush_actions(actions);
+        cancelled
     }
 }
 

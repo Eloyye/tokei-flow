@@ -267,3 +267,281 @@ fn shared_interactive_v1() -> TestResult<()> {
     coord.shutdown();
     Ok(())
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn shared_scheduling_v1() -> TestResult<()> {
+    use std::time::{Duration, Instant};
+    use tokeiflow::{
+        CachePolicy, Coordinator, CoordinatorConfig, ExecutionPolicy, Freshness, NodePolicy,
+        PoolConfig, PoolId, PrefetchStatus, Priority, ProvisionalReason, ReadMode, WorkStatus,
+    };
+
+    let fixture: Value =
+        serde_json::from_str(include_str!("../../../fixtures/scheduling-v1.json"))?;
+    assert_eq!(fixture["version"], 1);
+
+    let parse_prio = |s: &str| -> Result<Priority, &'static str> {
+        match s {
+            "background" => Ok(Priority::Background),
+            "normal" => Ok(Priority::Normal),
+            "high" => Ok(Priority::High),
+            "critical" => Ok(Priority::Critical),
+            _ => Err("unknown priority"),
+        }
+    };
+
+    let mut gb =
+        GraphBuilder::with_workspace(fixture["workspace"].as_str().ok_or("missing workspace")?);
+    let init = fixture["initial_inputs"]
+        .as_object()
+        .ok_or("missing initial_inputs")?;
+    for (k, v) in init {
+        gb.add_input_with_value(k.as_str(), v.as_i64().ok_or("input int")?)?;
+    }
+    gb.register_computation(
+        ComputationDefinition::builder::<i64>("double", SemanticVersion::default())
+            .input::<i64>("x")
+            .build(|inv| Ok(*inv.get::<i64>("x")? * 2))?,
+    );
+    gb.register_computation(
+        ComputationDefinition::builder::<i64>("shift", SemanticVersion::default())
+            .input::<i64>("x")
+            .build(|inv| Ok(*inv.get::<i64>("x")? + 5))?,
+    );
+    gb.register_computation(
+        ComputationDefinition::builder::<i64>("manual_op", SemanticVersion::default())
+            .input::<i64>("x")
+            .build(|inv| Ok(*inv.get::<i64>("x")? + 100))?,
+    );
+    gb.register_computation(
+        ComputationDefinition::builder::<i64>("uncached", SemanticVersion::default())
+            .input::<i64>("x")
+            .cache_policy(CachePolicy::Disabled)
+            .build(|inv| Ok(*inv.get::<i64>("x")? * 3))?,
+    );
+    gb.add_node(NodeBuilder::new("interactive_out", "double").bind("x", "x"));
+    gb.add_node(NodeBuilder::new("bg_out", "shift").bind("x", "y"));
+    gb.add_node(NodeBuilder::new("opt_out", "shift").bind("x", "z"));
+    gb.add_node(NodeBuilder::new("manual_out", "manual_op").bind("x", "x"));
+    gb.add_node(NodeBuilder::new("uncached_out", "uncached").bind("x", "x"));
+
+    let mut cfg = CoordinatorConfig::new();
+    for (pool_name, raw) in fixture["pools"].as_object().ok_or("missing pools")? {
+        let mut pc = PoolConfig::new(
+            usize::try_from(raw["max_concurrency"].as_u64().ok_or("mc")?)?,
+            usize::try_from(raw["max_queue_size"].as_u64().ok_or("mq")?)?,
+        );
+        if let Some(aging) = raw.get("fairness_aging_steps").and_then(Value::as_u64) {
+            pc = pc.fairness_aging_steps(aging);
+        }
+        if let Some(spec) = raw
+            .get("max_speculative_concurrency")
+            .and_then(Value::as_u64)
+        {
+            pc = pc.max_speculative_concurrency(usize::try_from(spec)?);
+        }
+        cfg = cfg.pool(PoolId::new(pool_name.as_str())?, pc);
+    }
+    cfg = cfg
+        .node_policy(
+            "interactive_out",
+            NodePolicy::new()
+                .pool(PoolId::new("interactive")?)
+                .priority(Priority::High)
+                .allow_speculative(true),
+        )
+        .node_policy(
+            "bg_out",
+            NodePolicy::new()
+                .pool(PoolId::new("background")?)
+                .priority(Priority::Background)
+                .allow_speculative(true),
+        )
+        .node_policy(
+            "opt_out",
+            NodePolicy::new()
+                .pool(PoolId::new("background")?)
+                .priority(Priority::Normal)
+                .allow_speculative(false),
+        )
+        .node_policy(
+            "manual_out",
+            NodePolicy::new()
+                .pool(PoolId::new("interactive")?)
+                .execution(ExecutionPolicy::Manual)
+                .allow_speculative(true),
+        )
+        .node_policy(
+            "uncached_out",
+            NodePolicy::new()
+                .pool(PoolId::new("background")?)
+                .allow_speculative(true),
+        );
+
+    let coord = Coordinator::with_config(gb.build()?, cfg)?;
+
+    for step in fixture["steps"].as_array().ok_or("missing steps")? {
+        match step["name"].as_str().ok_or("missing step name")? {
+            "verify_initial_pools_and_priorities" => {
+                let sched = coord.inspect_scheduler();
+                let pool_names: Vec<String> =
+                    sched.pools.iter().map(|p| p.pool.to_string()).collect();
+                assert_eq!(to_value(&pool_names)?, step["expect_pools"]);
+                for (node, prio) in step["expect_priorities"]
+                    .as_object()
+                    .ok_or("expect_priorities")?
+                {
+                    assert_eq!(
+                        coord.target_priority(node.as_str())?,
+                        parse_prio(prio.as_str().ok_or("prio")?)?
+                    );
+                }
+            }
+            "dynamic_priority_update_and_clear" => {
+                let target = step["target"].as_str().ok_or("target")?;
+                coord.set_target_priority(
+                    target,
+                    parse_prio(step["set_priority"].as_str().ok_or("sp")?)?,
+                )?;
+                assert_eq!(
+                    coord.target_priority(target)?,
+                    parse_prio(step["expect_after_set"].as_str().ok_or("eas")?)?
+                );
+                let prev = coord.clear_target_priority(target)?;
+                assert_eq!(
+                    prev,
+                    Some(parse_prio(step["expect_cleared"].as_str().ok_or("ec")?)?)
+                );
+                assert_eq!(
+                    coord.target_priority(target)?,
+                    parse_prio(step["expect_after_clear"].as_str().ok_or("eac")?)?
+                );
+            }
+            "prefetch_authorization_gates" => {
+                for item in step["denied"].as_array().ok_or("denied")? {
+                    let target = item["target"].as_str().ok_or("t")?;
+                    let r = coord.prefetch(target)?;
+                    assert_eq!(
+                        to_value(r.status())?,
+                        serde_json::json!({ "Skipped": item["reason"] })
+                    );
+                }
+                let allowed = step["allowed_target"].as_str().ok_or("at")?;
+                let receipt = coord.prefetch(allowed)?;
+                let deadline = Instant::now() + Duration::from_secs(3);
+                while receipt.status() != PrefetchStatus::Completed {
+                    assert!(Instant::now() < deadline, "prefetch did not complete");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                let snap = coord.request(allowed, ReadMode::Strict)?;
+                assert!(snap.is_current());
+                assert!(snap.reused);
+                assert_eq!(
+                    snap.value_as::<i64>(),
+                    step["expect_value"].as_i64().as_ref()
+                );
+            }
+            "transient_scope_isolated_scrub_and_discard" => {
+                let target = step["prime_target"].as_str().ok_or("pt")?;
+                let primed = coord.request(target, ReadMode::Strict)?;
+                assert_eq!(
+                    primed.value_as::<i64>(),
+                    step["expect_committed"].as_i64().as_ref()
+                );
+                let scope = coord.begin_transient_scope()?;
+                let inp = step["scrub_input"].as_str().ok_or("si")?;
+                for item in step["scrub_values"].as_array().ok_or("sv")? {
+                    scope.set_input(inp, item["input"].as_i64().ok_or("inp")?)?;
+                    let snap = scope.request(target, ReadMode::Strict)?;
+                    assert_eq!(snap.freshness, Freshness::Provisional);
+                    assert!(snap.is_transient());
+                    assert_eq!(
+                        snap.provisional.as_ref().map(|p| p.reason),
+                        Some(ProvisionalReason::TransientOverride)
+                    );
+                    assert_eq!(
+                        snap.value_as::<i64>(),
+                        item["expect_preview"].as_i64().as_ref()
+                    );
+                    let committed = coord.status(target, ReadMode::Strict)?;
+                    assert!(committed.is_current());
+                    assert!(!committed.is_transient());
+                    assert_eq!(
+                        committed.value_as::<i64>(),
+                        step["expect_committed"].as_i64().as_ref()
+                    );
+                }
+                let manual = scope.request(
+                    step["manual_target"].as_str().ok_or("mt")?,
+                    ReadMode::Strict,
+                )?;
+                assert_eq!(manual.work_status, WorkStatus::Idle);
+                scope.discard();
+                assert!(scope.is_closed());
+                assert_eq!(coord.active_transient_scope_count(), 0);
+                assert_eq!(
+                    coord.status(target, ReadMode::Strict)?.value_as::<i64>(),
+                    step["expect_committed_after_discard"].as_i64().as_ref()
+                );
+                assert!(coord.verify_clean(target)?.matches);
+            }
+            "transient_scope_commit_promotes_atomically" => {
+                let target = step["target"].as_str().ok_or("t")?;
+                let scope = coord.begin_transient_scope()?;
+                scope.set_input(
+                    step["override_input"].as_str().ok_or("oi")?,
+                    step["override_value"].as_i64().ok_or("ov")?,
+                )?;
+                let preview = scope.request(target, ReadMode::Strict)?;
+                assert!(preview.is_transient());
+                assert_eq!(
+                    preview.value_as::<i64>(),
+                    step["expect_preview"].as_i64().as_ref()
+                );
+                assert_eq!(
+                    coord.status(target, ReadMode::Strict)?.value_as::<i64>(),
+                    step["expect_committed_before"].as_i64().as_ref()
+                );
+                scope.commit()?;
+                let after = coord.request(target, ReadMode::Strict)?;
+                assert!(after.is_current());
+                assert!(!after.is_transient());
+                assert_eq!(
+                    after.value_as::<i64>(),
+                    step["expect_committed_after"].as_i64().as_ref()
+                );
+                assert!(coord.verify_clean(target)?.matches);
+            }
+            "prefetch_window_declarative_replacement" => {
+                let upd = &step["update_input"];
+                coord.set_input(
+                    upd["node"].as_str().ok_or("n")?,
+                    upd["value"].as_i64().ok_or("v")?,
+                )?;
+                let win: Vec<String> = step["window"]
+                    .as_array()
+                    .ok_or("w")?
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_owned).ok_or("str"))
+                    .collect::<Result<_, _>>()?;
+                let receipts = coord.set_prefetch_window(win.clone())?;
+                assert_eq!(receipts.len(), win.len());
+                let snap = coord.request(win[0].as_str(), ReadMode::Strict)?;
+                assert_eq!(
+                    snap.value_as::<i64>(),
+                    step["expect_value"].as_i64().as_ref()
+                );
+                assert!(
+                    coord
+                        .set_prefetch_window(std::iter::empty::<&str>())?
+                        .is_empty()
+                );
+            }
+            other => return Err(format!("unknown step {other}").into()),
+        }
+    }
+
+    coord.shutdown();
+    Ok(())
+}

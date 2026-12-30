@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use coordinator::{
-    NativeCoordinator, NativeNodePolicy, NativeRequestHandle, NativeSubscription,
-    NativeTargetSnapshot,
+    NativeCoordinator, NativeNodePolicy, NativePoolConfig, NativePrefetchReceipt,
+    NativeRequestHandle, NativeSubscription, NativeTargetSnapshot, NativeTransientScope,
 };
 use pyo3::exceptions::{PyException, PyRuntimeError, PyValueError};
 use pyo3::types::{PyDict, PyTuple};
@@ -89,6 +89,12 @@ create_exception!(
     RequestTimeoutError,
     CoordinatorError,
     "Synchronous request wait exceeded caller timeout."
+);
+create_exception!(
+    tokeiflow,
+    TransientScopeClosedError,
+    CoordinatorError,
+    "Transient preview scope has already been committed or discarded."
 );
 create_exception!(
     tokeiflow,
@@ -493,7 +499,11 @@ impl Builder {
         session_epoch = 1,
         manual_clock = false,
         storage = None,
-        memory_budget = None
+        memory_budget = None,
+        pools = None,
+        fairness_aging_steps = 4,
+        max_speculative_in_flight = 2,
+        max_speculative_queued = 64
     ))]
     fn build_coordinator(
         &mut self,
@@ -508,6 +518,10 @@ impl Builder {
         manual_clock: bool,
         storage: Option<&Storage>,
         memory_budget: Option<u64>,
+        pools: Option<BTreeMap<String, NativePoolConfig>>,
+        fairness_aging_steps: u64,
+        max_speculative_in_flight: usize,
+        max_speculative_queued: usize,
     ) -> PyResult<NativeCoordinator> {
         let graph = validate_python_graph(self.inner.take())?;
         self.bridge.state().coordinator_weak = Some(functions_weak);
@@ -522,6 +536,10 @@ impl Builder {
             session_epoch,
             manual_clock,
             catalog(storage, memory_budget),
+            pools,
+            fairness_aging_steps,
+            max_speculative_in_flight,
+            max_speculative_queued,
         )
     }
 }
@@ -664,10 +682,13 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<State>()?;
     m.add_class::<ResultHandle>()?;
     m.add_class::<ExternalRef>()?;
+    m.add_class::<NativePoolConfig>()?;
     m.add_class::<NativeNodePolicy>()?;
     m.add_class::<NativeTargetSnapshot>()?;
     m.add_class::<NativeRequestHandle>()?;
     m.add_class::<NativeSubscription>()?;
+    m.add_class::<NativePrefetchReceipt>()?;
+    m.add_class::<NativeTransientScope>()?;
     m.add_class::<NativeCoordinator>()?;
     let py = m.py();
     m.add("TokeiFlowError", py.get_type::<TokeiFlowError>())?;
@@ -684,5 +705,9 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         py.get_type::<RequestCancelledError>(),
     )?;
     m.add("RequestTimeoutError", py.get_type::<RequestTimeoutError>())?;
+    m.add(
+        "TransientScopeClosedError",
+        py.get_type::<TransientScopeClosedError>(),
+    )?;
     m.add("TemporaryFailure", py.get_type::<TemporaryFailure>())
 }

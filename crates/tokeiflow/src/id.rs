@@ -335,6 +335,57 @@ impl fmt::Display for RequestId {
     }
 }
 
+string_id!(
+    /// Named execution pool identifier for isolating worker concurrency and queues (M6, Q43).
+    PoolId,
+    "pool"
+);
+
+impl Default for PoolId {
+    fn default() -> Self {
+        Self("default".to_owned())
+    }
+}
+
+/// Unique identifier for an isolated transient edit/preview scope (M6, Q37, A17).
+///
+/// Transient scopes layer temporary input overrides over committed inputs without
+/// mutating authoritative snapshots or writing to persistent storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TransientScopeId(pub u64);
+
+impl TransientScopeId {
+    /// Underlying numeric counter.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for TransientScopeId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "transient:{}", self.0)
+    }
+}
+
+/// Unique identifier for a bounded speculative prefetch request (M6, Q41, A17).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PrefetchId(pub u64);
+
+impl PrefetchId {
+    /// Underlying numeric counter.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for PrefetchId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "prefetch:{}", self.0)
+    }
+}
+
 /// Fixed-size 256-bit persistent cryptographic digest (BLAKE3).
 ///
 /// Immune to process-local hash randomization and platform endianness

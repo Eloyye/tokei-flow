@@ -1,0 +1,81 @@
+{
+  "version": 1,
+  "description": "Shared M6 advanced interactive scheduling conformance fixture for Rust and Python.",
+  "workspace": "m6-conformance",
+  "pools": {
+    "interactive": {
+      "max_concurrency": 2,
+      "max_queue_size": 16,
+      "fairness_aging_steps": 2,
+      "max_speculative_concurrency": 1
+    },
+    "background": {
+      "max_concurrency": 1,
+      "max_queue_size": 16,
+      "fairness_aging_steps": 2,
+      "max_speculative_concurrency": 1
+    }
+  },
+  "initial_inputs": {
+    "x": 10,
+    "y": 20,
+    "z": 30
+  },
+  "steps": [
+    {
+      "name": "verify_initial_pools_and_priorities",
+      "expect_pools": ["background", "default", "interactive"],
+      "expect_priorities": {
+        "interactive_out": "high",
+        "bg_out": "background",
+        "opt_out": "normal"
+      }
+    },
+    {
+      "name": "dynamic_priority_update_and_clear",
+      "target": "bg_out",
+      "set_priority": "critical",
+      "expect_after_set": "critical",
+      "expect_cleared": "critical",
+      "expect_after_clear": "background"
+    },
+    {
+      "name": "prefetch_authorization_gates",
+      "denied": [
+        { "target": "opt_out", "reason": "DeniedNotAuthorized" },
+        { "target": "manual_out", "reason": "DeniedManualPolicy" },
+        { "target": "uncached_out", "reason": "DeniedNotMemoryCached" }
+      ],
+      "allowed_target": "bg_out",
+      "expect_value": 25
+    },
+    {
+      "name": "transient_scope_isolated_scrub_and_discard",
+      "prime_target": "interactive_out",
+      "expect_committed": 20,
+      "scrub_input": "x",
+      "scrub_values": [
+        { "input": 11, "expect_preview": 22 },
+        { "input": 12, "expect_preview": 24 },
+        { "input": 15, "expect_preview": 30 }
+      ],
+      "manual_target": "manual_out",
+      "expect_committed_after_discard": 20
+    },
+    {
+      "name": "transient_scope_commit_promotes_atomically",
+      "override_input": "x",
+      "override_value": 40,
+      "target": "interactive_out",
+      "expect_preview": 80,
+      "expect_committed_before": 20,
+      "expect_committed_after": 80
+    },
+    {
+      "name": "prefetch_window_declarative_replacement",
+      "update_input": { "node": "y", "value": 50 },
+      "window": ["bg_out"],
+      "expect_value": 55
+    }
+  ]
+}

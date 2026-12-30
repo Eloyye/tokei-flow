@@ -451,6 +451,13 @@ pub enum CoordinatorError {
         /// Explanation of the invalid setting.
         message: String,
     },
+
+    /// Operation attempted on a transient preview scope that was already committed or discarded.
+    #[error("transient scope {scope_id} is already closed")]
+    TransientScopeClosed {
+        /// Closed transient scope identifier.
+        scope_id: crate::id::TransientScopeId,
+    },
 }
 
 fn format_cycle_path(path: &[NodeId]) -> String {

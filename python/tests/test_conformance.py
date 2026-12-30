@@ -197,3 +197,145 @@ class Conformance(TestCase):
 
                     self.assertEqual(flight_calls, expect["flight_calls"])
                     self.assertEqual(events_calls, expect["events_calls"])
+
+    def test_shared_scheduling_v1(self):
+        import time
+
+        scheduling_fixture = Path(__file__).resolve().parents[2] / "fixtures" / "scheduling-v1.json"
+        fixture = json.loads(scheduling_fixture.read_text(encoding="utf-8"))
+        self.assertEqual(fixture["version"], 1)
+
+        graph = tf.GraphBuilder(workspace=fixture["workspace"])
+        for name, val in fixture["initial_inputs"].items():
+            graph.add_input(name, int, val)
+
+        @graph.computation("double", version=(1, 0, 0), inputs={"x": int}, output=int)
+        def double(x):
+            return x * 2
+
+        @graph.computation("shift", version=(1, 0, 0), inputs={"x": int}, output=int)
+        def shift(x):
+            return x + 5
+
+        @graph.computation("manual_op", version=(1, 0, 0), inputs={"x": int}, output=int)
+        def manual_op(x):
+            return x + 100
+
+        @graph.computation(
+            "uncached", version=(1, 0, 0), inputs={"x": int}, output=int, cache="disabled"
+        )
+        def uncached(x):
+            return x * 3
+
+        graph.add_node("interactive_out", "double", {"x": "x"})
+        graph.add_node("bg_out", "shift", {"x": "y"})
+        graph.add_node("opt_out", "shift", {"x": "z"})
+        graph.add_node("manual_out", "manual_op", {"x": "x"})
+        graph.add_node("uncached_out", "uncached", {"x": "x"})
+
+        pools = {
+            name: tf.PoolConfig(
+                max_concurrency=raw["max_concurrency"],
+                max_queue_size=raw["max_queue_size"],
+                fairness_aging_steps=raw.get("fairness_aging_steps"),
+                max_speculative_concurrency=raw.get("max_speculative_concurrency"),
+            )
+            for name, raw in fixture["pools"].items()
+        }
+        policies = {
+            "interactive_out": tf.NodePolicy(
+                pool="interactive", priority="high", allow_speculative=True
+            ),
+            "bg_out": tf.NodePolicy(
+                pool="background", priority="background", allow_speculative=True
+            ),
+            "opt_out": tf.NodePolicy(pool="background", priority="normal", allow_speculative=False),
+            "manual_out": tf.NodePolicy(
+                pool="interactive", execution="manual", allow_speculative=True
+            ),
+            "uncached_out": tf.NodePolicy(pool="background", allow_speculative=True),
+        }
+
+        with graph.build_coordinator(pools=pools, policies=policies) as coord:
+            for step in fixture["steps"]:
+                name = step["name"]
+                with self.subTest(step=name):
+                    if name == "verify_initial_pools_and_priorities":
+                        sched = coord.inspect_scheduler()
+                        self.assertEqual([p["pool"] for p in sched["pools"]], step["expect_pools"])
+                        for node, prio in step["expect_priorities"].items():
+                            self.assertEqual(coord.target_priority(node), prio)
+                    elif name == "dynamic_priority_update_and_clear":
+                        target = step["target"]
+                        coord.set_target_priority(target, step["set_priority"])
+                        self.assertEqual(coord.target_priority(target), step["expect_after_set"])
+                        prev = coord.clear_target_priority(target)
+                        self.assertEqual(prev, step["expect_cleared"])
+                        self.assertEqual(coord.target_priority(target), step["expect_after_clear"])
+                    elif name == "prefetch_authorization_gates":
+                        for item in step["denied"]:
+                            receipt = coord.prefetch(item["target"])
+                            self.assertEqual(receipt.status, {"Skipped": item["reason"]})
+                        allowed = step["allowed_target"]
+                        receipt = coord.prefetch(allowed)
+                        deadline = time.monotonic() + 3.0
+                        while receipt.status != "Completed":
+                            self.assertLess(time.monotonic(), deadline)
+                            time.sleep(0.005)
+                        snap = coord.request(allowed, mode="strict")
+                        self.assertTrue(snap.is_current)
+                        self.assertTrue(snap.reused)
+                        self.assertEqual(snap.value, step["expect_value"])
+                    elif name == "transient_scope_isolated_scrub_and_discard":
+                        target = step["prime_target"]
+                        primed = coord.request(target, mode="strict")
+                        self.assertEqual(primed.value, step["expect_committed"])
+                        scope = coord.begin_transient_scope()
+                        for item in step["scrub_values"]:
+                            scope.set_input(step["scrub_input"], item["input"])
+                            snap = scope.request(target, mode="strict")
+                            self.assertEqual(snap.freshness, "Provisional")
+                            self.assertTrue(snap.is_transient)
+                            self.assertEqual(snap.provisional["reason"], "TransientOverride")
+                            self.assertEqual(snap.value, item["expect_preview"])
+                            committed = coord.status(target, mode="strict")
+                            self.assertTrue(committed.is_current)
+                            self.assertFalse(committed.is_transient)
+                            self.assertEqual(committed.value, step["expect_committed"])
+                        manual = scope.request(step["manual_target"], mode="strict")
+                        self.assertEqual(manual.work_status, "Idle")
+                        scope.discard()
+                        self.assertTrue(scope.is_closed())
+                        self.assertEqual(coord.active_transient_scope_count(), 0)
+                        self.assertEqual(
+                            coord.status(target, mode="strict").value,
+                            step["expect_committed_after_discard"],
+                        )
+                        self.assertTrue(coord.verify_clean(target)["matches"])
+                    elif name == "transient_scope_commit_promotes_atomically":
+                        target = step["target"]
+                        with coord.begin_transient_scope() as scope:
+                            scope.set_input(step["override_input"], step["override_value"])
+                            preview = scope.request(target, mode="strict")
+                            self.assertTrue(preview.is_transient)
+                            self.assertEqual(preview.value, step["expect_preview"])
+                            self.assertEqual(
+                                coord.status(target, mode="strict").value,
+                                step["expect_committed_before"],
+                            )
+                            scope.commit()
+                        after = coord.request(target, mode="strict")
+                        self.assertTrue(after.is_current)
+                        self.assertFalse(after.is_transient)
+                        self.assertEqual(after.value, step["expect_committed_after"])
+                        self.assertTrue(coord.verify_clean(target)["matches"])
+                    elif name == "prefetch_window_declarative_replacement":
+                        upd = step["update_input"]
+                        coord.set_input(upd["node"], upd["value"])
+                        receipts = coord.set_prefetch_window(step["window"])
+                        self.assertEqual(len(receipts), len(step["window"]))
+                        snap = coord.request(step["window"][0], mode="strict")
+                        self.assertEqual(snap.value, step["expect_value"])
+                        self.assertEqual(coord.set_prefetch_window([]), [])
+                    else:
+                        self.fail(f"unknown step {name}")

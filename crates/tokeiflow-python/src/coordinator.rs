@@ -1,4 +1,5 @@
-//! Interactive Rust-to-Python coordinator, policy, snapshot, request, and subscription bindings (M3).
+//! Interactive Rust-to-Python coordinator, policy, pool, priority, transient scope,
+//! speculative prefetch, snapshot, request, and subscription bindings (M3–M6).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -8,15 +9,16 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use tokeiflow::{
     Catalog, Clock, Coordinator, CoordinatorConfig, CoordinatorError as CoreCoordinatorError,
-    ExecutionPolicy, ForceMode, ManualClock, NodePolicy, PreviewRule, ReadMode, RequestHandle,
-    RequestOptions, RetryPolicy, SessionEpoch, Subscription, SupersessionPolicy, SystemClock,
-    TargetSnapshot, ThreadPoolExecutor,
+    ExecutionAdapter, ExecutionPolicy, ForceMode, ManualClock, NodePolicy, PoolConfig, PoolId,
+    PrefetchReceipt, PreviewRule, Priority, ReadMode, RequestHandle, RequestOptions, RetryPolicy,
+    SessionEpoch, Subscription, SupersessionPolicy, SystemClock, TargetSnapshot,
+    ThreadPoolExecutor, TransientScope,
 };
 
 use crate::value::{State, to_python};
 use crate::{
-    CoordinatorError, QueueSaturatedError, RequestCancelledError, RequestTimeoutError, details,
-    eval_error, metadata,
+    CoordinatorError, QueueSaturatedError, RequestCancelledError, RequestTimeoutError,
+    TransientScopeClosedError, details, eval_error, identity_error, metadata,
 };
 
 pub(crate) fn coordinator_error(error: CoreCoordinatorError) -> PyErr {
@@ -33,6 +35,10 @@ pub(crate) fn coordinator_error(error: CoreCoordinatorError) -> PyErr {
         CoreCoordinatorError::RequestTimedOut { .. } => {
             let msg = error.to_string();
             details(RequestTimeoutError::new_err(msg), error)
+        }
+        CoreCoordinatorError::TransientScopeClosed { .. } => {
+            let msg = error.to_string();
+            details(TransientScopeClosedError::new_err(msg), error)
         }
         other => {
             let msg = other.to_string();
@@ -53,21 +59,104 @@ pub(crate) fn parse_force_mode(force: &str) -> PyResult<ForceMode> {
     Ok(crate::options(force)?.force)
 }
 
+pub(crate) fn parse_priority(priority: &str) -> PyResult<Priority> {
+    match priority {
+        "background" => Ok(Priority::Background),
+        "normal" => Ok(Priority::Normal),
+        "high" => Ok(Priority::High),
+        "critical" => Ok(Priority::Critical),
+        _ => Err(PyValueError::new_err(
+            "priority must be 'background', 'normal', 'high' or 'critical'",
+        )),
+    }
+}
+
+pub(crate) const fn priority_str(priority: Priority) -> &'static str {
+    match priority {
+        Priority::Background => "background",
+        Priority::Normal => "normal",
+        Priority::High => "high",
+        Priority::Critical => "critical",
+    }
+}
+
 pub(crate) fn request_options(
     mode: &str,
     force: &str,
     trigger_manual: bool,
+    priority: Option<&str>,
 ) -> PyResult<RequestOptions> {
     let base = match parse_read_mode(mode)? {
         ReadMode::Strict => RequestOptions::strict(),
         ReadMode::Preview => RequestOptions::preview(),
     };
-    Ok(base
+    let mut opts = base
         .force(parse_force_mode(force)?)
-        .trigger_manual(trigger_manual))
+        .trigger_manual(trigger_manual);
+    if let Some(p) = priority {
+        opts = opts.priority(parse_priority(p)?);
+    }
+    Ok(opts)
 }
 
-/// Immutable per-node execution, supersession, retry, and preview policy.
+/// Configuration for a named execution pool (M6, Q43).
+#[pyclass(frozen, module = "tokeiflow", name = "PoolConfig", from_py_object)]
+#[derive(Clone, Debug)]
+pub(crate) struct NativePoolConfig(pub(crate) PoolConfig);
+
+#[pymethods]
+impl NativePoolConfig {
+    #[new]
+    #[pyo3(signature = (
+        *,
+        max_concurrency = 4,
+        max_queue_size = 1024,
+        fairness_aging_steps = None,
+        max_speculative_concurrency = None
+    ))]
+    fn new(
+        max_concurrency: usize,
+        max_queue_size: usize,
+        fairness_aging_steps: Option<u64>,
+        max_speculative_concurrency: Option<usize>,
+    ) -> Self {
+        let mut cfg = PoolConfig::new(max_concurrency, max_queue_size);
+        if let Some(steps) = fairness_aging_steps {
+            cfg = cfg.fairness_aging_steps(steps);
+        }
+        if let Some(cap) = max_speculative_concurrency {
+            cfg = cfg.max_speculative_concurrency(cap);
+        }
+        Self(cfg)
+    }
+
+    #[getter]
+    fn max_concurrency(&self) -> usize {
+        self.0.max_concurrency
+    }
+
+    #[getter]
+    fn max_queue_size(&self) -> usize {
+        self.0.max_queue_size
+    }
+
+    #[getter]
+    fn fairness_aging_steps(&self) -> u64 {
+        self.0.fairness_aging_steps
+    }
+
+    #[getter]
+    fn max_speculative_concurrency(&self) -> usize {
+        self.0.max_speculative_concurrency
+    }
+
+    fn __repr__(&self) -> String {
+        format!("PoolConfig({:?})", self.0)
+    }
+}
+
+/// Immutable per-node execution, supersession, retry, preview, pool, priority, and
+/// speculative prefetch policy (M3–M6).
 #[pyclass(frozen, module = "tokeiflow", name = "NodePolicy", from_py_object)]
 #[derive(Clone, Debug)]
 pub(crate) struct NativeNodePolicy(pub(crate) NodePolicy);
@@ -85,7 +174,10 @@ impl NativeNodePolicy {
         retry_backoff_ms = 0,
         preview_ports = None,
         preview_on_pending = true,
-        preview_on_failed = true
+        preview_on_failed = true,
+        pool = "default",
+        priority = "normal",
+        allow_speculative = false
     ))]
     fn new(
         execution: &str,
@@ -96,6 +188,9 @@ impl NativeNodePolicy {
         preview_ports: Option<Vec<String>>,
         preview_on_pending: bool,
         preview_on_failed: bool,
+        pool: &str,
+        priority: &str,
+        allow_speculative: bool,
     ) -> PyResult<Self> {
         let exec_policy = match execution {
             "immediate" => ExecutionPolicy::Immediate,
@@ -133,10 +228,16 @@ impl NativeNodePolicy {
             RetryPolicy::bounded(max_auto_retries, Duration::from_millis(retry_backoff_ms))
         };
 
+        let pool_id = PoolId::new(pool).map_err(identity_error)?;
+        let parsed_priority = parse_priority(priority)?;
+
         let mut policy = NodePolicy::new()
             .execution(exec_policy)
             .supersession(super_policy)
-            .retry(retry);
+            .retry(retry)
+            .pool(pool_id)
+            .priority(parsed_priority)
+            .allow_speculative(allow_speculative);
         if let Some(ports) = preview_ports {
             let rule = PreviewRule::for_ports(ports)
                 .with_on_pending(preview_on_pending)
@@ -182,6 +283,16 @@ impl NativeTargetSnapshot {
     #[getter]
     fn is_provisional(&self) -> bool {
         self.0.is_provisional()
+    }
+
+    #[getter]
+    fn is_transient(&self) -> bool {
+        self.0.is_transient()
+    }
+
+    #[getter]
+    fn transient_scope(&self) -> Option<u64> {
+        self.0.transient_scope.map(|s| s.0)
     }
 
     #[getter]
@@ -280,6 +391,11 @@ impl NativeRequestHandle {
         res.map(NativeTargetSnapshot).map_err(coordinator_error)
     }
 
+    fn set_priority(&self, py: Python<'_>, priority: &str) -> PyResult<bool> {
+        let prio = parse_priority(priority)?;
+        Ok(py.detach(|| self.0.set_priority(prio)))
+    }
+
     fn cancel(&self, py: Python<'_>) -> bool {
         py.detach(|| self.0.cancel())
     }
@@ -313,6 +429,12 @@ impl NativeSubscription {
             ReadMode::Strict => "strict",
             ReadMode::Preview => "preview",
         }
+    }
+
+    fn set_priority(&self, py: Python<'_>, priority: &str) -> PyResult<()> {
+        let prio = parse_priority(priority)?;
+        py.detach(|| self.0.set_priority(prio));
+        Ok(())
     }
 
     fn is_closed(&self) -> bool {
@@ -360,7 +482,151 @@ impl NativeSubscription {
     }
 }
 
-/// Authoritative native interactive coordinator backed by Rust worker threads.
+/// Native receipt tracking a bounded speculative prefetch (M6, Q41).
+#[pyclass(module = "tokeiflow", name = "PrefetchReceipt")]
+pub(crate) struct NativePrefetchReceipt(pub(crate) PrefetchReceipt);
+
+#[pymethods]
+impl NativePrefetchReceipt {
+    #[getter]
+    fn id(&self) -> u64 {
+        self.0.id().0
+    }
+
+    #[getter]
+    fn target(&self) -> String {
+        self.0.target().to_string()
+    }
+
+    #[getter]
+    fn initial_status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        metadata(py, &self.0.initial_status())
+    }
+
+    #[getter]
+    fn status(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let st = py.detach(|| self.0.status());
+        metadata(py, &st)
+    }
+
+    #[getter]
+    fn attempt_id(&self, py: Python<'_>) -> Option<u64> {
+        py.detach(|| self.0.attempt_id()).map(|id| id.0)
+    }
+
+    fn cancel(&self, py: Python<'_>) -> bool {
+        py.detach(|| self.0.cancel())
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PrefetchReceipt(id={}, target={:?})",
+            self.0.id().0,
+            self.0.target().as_str()
+        )
+    }
+}
+
+/// Native handle for an isolated transient preview scope (M6, Q37, A17).
+#[pyclass(module = "tokeiflow")]
+pub(crate) struct NativeTransientScope(pub(crate) TransientScope);
+
+#[pymethods]
+impl NativeTransientScope {
+    #[getter]
+    fn id(&self) -> u64 {
+        self.0.id().0
+    }
+
+    #[getter]
+    fn revision(&self, py: Python<'_>) -> PyResult<u64> {
+        py.detach(|| self.0.revision())
+            .map(tokeiflow::Revision::get)
+            .map_err(coordinator_error)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.0.is_closed()
+    }
+
+    fn overrides(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let ov = py
+            .detach(|| self.0.overrides())
+            .map_err(coordinator_error)?;
+        metadata(py, &ov)
+    }
+
+    fn set_input(&self, py: Python<'_>, node: String, state: &State) -> PyResult<u64> {
+        let input_state = state.0.clone();
+        py.detach(move || self.0.set_input_state(node, input_state))
+            .map(tokeiflow::Revision::get)
+            .map_err(coordinator_error)
+    }
+
+    fn clear_override(&self, py: Python<'_>, node: String) -> PyResult<u64> {
+        py.detach(move || self.0.clear_override(node))
+            .map(tokeiflow::Revision::get)
+            .map_err(coordinator_error)
+    }
+
+    fn status(&self, py: Python<'_>, target: String, mode: &str) -> PyResult<NativeTargetSnapshot> {
+        let read_mode = parse_read_mode(mode)?;
+        py.detach(move || self.0.status(target, read_mode))
+            .map(NativeTargetSnapshot)
+            .map_err(coordinator_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, mode, force, trigger_manual, priority = None, timeout_ms = None))]
+    fn request(
+        &self,
+        py: Python<'_>,
+        target: String,
+        mode: &str,
+        force: &str,
+        trigger_manual: bool,
+        priority: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<NativeTargetSnapshot> {
+        let opts = request_options(mode, force, trigger_manual, priority)?;
+        let res = py.detach(move || {
+            let handle = self.0.request_async_with(target, opts)?;
+            match timeout_ms {
+                Some(ms) => handle.wait_timeout(Duration::from_millis(ms)),
+                None => handle.wait(),
+            }
+        });
+        res.map(NativeTargetSnapshot).map_err(coordinator_error)
+    }
+
+    #[pyo3(signature = (target, mode, force, trigger_manual, priority = None))]
+    fn request_async(
+        &self,
+        py: Python<'_>,
+        target: String,
+        mode: &str,
+        force: &str,
+        trigger_manual: bool,
+        priority: Option<&str>,
+    ) -> PyResult<NativeRequestHandle> {
+        let opts = request_options(mode, force, trigger_manual, priority)?;
+        py.detach(move || self.0.request_async_with(target, opts))
+            .map(NativeRequestHandle)
+            .map_err(coordinator_error)
+    }
+
+    fn commit(&self, py: Python<'_>) -> PyResult<u64> {
+        py.detach(|| self.0.commit())
+            .map(tokeiflow::Revision::get)
+            .map_err(coordinator_error)
+    }
+
+    fn discard(&self, py: Python<'_>) {
+        py.detach(|| self.0.discard());
+    }
+}
+
+/// Authoritative native interactive coordinator backed by Rust worker thread pools.
 #[pyclass(module = "tokeiflow")]
 pub(crate) struct NativeCoordinator {
     inner: Coordinator,
@@ -380,13 +646,26 @@ impl NativeCoordinator {
         session_epoch: u64,
         manual_clock: bool,
         catalog: Catalog,
+        pools: Option<BTreeMap<String, NativePoolConfig>>,
+        fairness_aging_steps: u64,
+        max_speculative_in_flight: usize,
+        max_speculative_queued: usize,
     ) -> PyResult<Self> {
         let mut config = CoordinatorConfig::new()
             .max_concurrency(max_concurrency)
             .max_queue_size(max_queued_jobs)
             .max_event_buffer(max_event_buffer)
             .max_preview_entries(preview_capacity)
-            .session_epoch(SessionEpoch(session_epoch));
+            .session_epoch(SessionEpoch(session_epoch))
+            .fairness_aging_steps(fairness_aging_steps)
+            .max_speculative_in_flight(max_speculative_in_flight)
+            .max_speculative_queued(max_speculative_queued);
+        if let Some(pool_map) = pools {
+            for (name, pool_cfg) in pool_map {
+                let pool_id = PoolId::new(name).map_err(identity_error)?;
+                config = config.pool(pool_id, pool_cfg.0);
+            }
+        }
         if let Some(def) = default_policy {
             config = config.default_policy(def.0);
         }
@@ -395,15 +674,40 @@ impl NativeCoordinator {
         }
         config.validate().map_err(coordinator_error)?;
 
-        let executor = Arc::new(ThreadPoolExecutor::new(config.max_concurrency));
+        let resolved = config.resolved_pools();
+        let default_id = PoolId::default();
+        let default_threads = resolved
+            .get(&default_id)
+            .map_or(config.max_concurrency, |p| p.max_concurrency);
+        let default_executor: Arc<dyn ExecutionAdapter> =
+            Arc::new(ThreadPoolExecutor::new(default_threads));
+        let mut pool_executors: BTreeMap<PoolId, Arc<dyn ExecutionAdapter>> = BTreeMap::new();
+        for (pool_id, pool_cfg) in resolved {
+            if pool_id == default_id {
+                pool_executors.insert(pool_id, Arc::clone(&default_executor));
+            } else {
+                pool_executors.insert(
+                    pool_id,
+                    Arc::new(ThreadPoolExecutor::new(pool_cfg.max_concurrency)),
+                );
+            }
+        }
+
         let (clock, manual_ref): (Arc<dyn Clock>, Option<Arc<ManualClock>>) = if manual_clock {
             let mc = Arc::new(ManualClock::new());
             (Arc::clone(&mc) as Arc<dyn Clock>, Some(mc))
         } else {
             (Arc::new(SystemClock::new()), None)
         };
-        let coord = Coordinator::with_adapters(graph, catalog, config, executor, clock)
-            .map_err(coordinator_error)?;
+        let coord = Coordinator::with_pool_adapters(
+            graph,
+            catalog,
+            config,
+            default_executor,
+            pool_executors,
+            clock,
+        )
+        .map_err(coordinator_error)?;
         Ok(Self {
             inner: coord,
             manual_clock: manual_ref,
@@ -459,7 +763,8 @@ impl NativeCoordinator {
         metadata(py, &plan)
     }
 
-    #[pyo3(signature = (target, mode, force, trigger_manual, timeout_ms = None))]
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (target, mode, force, trigger_manual, priority = None, timeout_ms = None))]
     fn request(
         &self,
         py: Python<'_>,
@@ -467,9 +772,10 @@ impl NativeCoordinator {
         mode: &str,
         force: &str,
         trigger_manual: bool,
+        priority: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> PyResult<NativeTargetSnapshot> {
-        let opts = request_options(mode, force, trigger_manual)?;
+        let opts = request_options(mode, force, trigger_manual, priority)?;
         let res = py.detach(move || {
             let handle = self.inner.request_async_with(target, opts)?;
             match timeout_ms {
@@ -480,6 +786,7 @@ impl NativeCoordinator {
         res.map(NativeTargetSnapshot).map_err(coordinator_error)
     }
 
+    #[pyo3(signature = (target, mode, force, trigger_manual, priority = None))]
     fn request_async(
         &self,
         py: Python<'_>,
@@ -487,23 +794,91 @@ impl NativeCoordinator {
         mode: &str,
         force: &str,
         trigger_manual: bool,
+        priority: Option<&str>,
     ) -> PyResult<NativeRequestHandle> {
-        let opts = request_options(mode, force, trigger_manual)?;
+        let opts = request_options(mode, force, trigger_manual, priority)?;
         py.detach(move || self.inner.request_async_with(target, opts))
             .map(NativeRequestHandle)
             .map_err(coordinator_error)
     }
 
+    #[pyo3(signature = (target, mode, priority = None))]
     fn subscribe(
         &self,
         py: Python<'_>,
         target: String,
         mode: &str,
+        priority: Option<&str>,
     ) -> PyResult<NativeSubscription> {
         let read_mode = parse_read_mode(mode)?;
-        py.detach(move || self.inner.subscribe(target, read_mode))
+        let prio = priority.map(parse_priority).transpose()?;
+        py.detach(move || self.inner.subscribe_with(target, read_mode, prio))
             .map(NativeSubscription)
             .map_err(coordinator_error)
+    }
+
+    fn set_target_priority(&self, py: Python<'_>, target: String, priority: &str) -> PyResult<()> {
+        let prio = parse_priority(priority)?;
+        py.detach(move || self.inner.set_target_priority(target, prio))
+            .map_err(coordinator_error)
+    }
+
+    fn clear_target_priority(
+        &self,
+        py: Python<'_>,
+        target: String,
+    ) -> PyResult<Option<&'static str>> {
+        let prev = py
+            .detach(move || self.inner.clear_target_priority(target))
+            .map_err(coordinator_error)?;
+        Ok(prev.map(priority_str))
+    }
+
+    fn target_priority(&self, py: Python<'_>, target: String) -> PyResult<&'static str> {
+        let prio = py
+            .detach(move || self.inner.target_priority(target))
+            .map_err(coordinator_error)?;
+        Ok(priority_str(prio))
+    }
+
+    fn begin_transient_scope(&self, py: Python<'_>) -> PyResult<NativeTransientScope> {
+        py.detach(|| self.inner.begin_transient_scope())
+            .map(NativeTransientScope)
+            .map_err(coordinator_error)
+    }
+
+    fn prefetch(&self, py: Python<'_>, target: String) -> PyResult<NativePrefetchReceipt> {
+        py.detach(move || self.inner.prefetch(target))
+            .map(NativePrefetchReceipt)
+            .map_err(coordinator_error)
+    }
+
+    fn set_prefetch_window(
+        &self,
+        py: Python<'_>,
+        targets: Vec<String>,
+    ) -> PyResult<Vec<NativePrefetchReceipt>> {
+        let receipts = py
+            .detach(move || self.inner.set_prefetch_window(targets))
+            .map_err(coordinator_error)?;
+        Ok(receipts.into_iter().map(NativePrefetchReceipt).collect())
+    }
+
+    fn cancel_speculative_for(&self, py: Python<'_>, target: String) -> usize {
+        py.detach(move || self.inner.cancel_speculative_for(target))
+    }
+
+    fn cancel_all_speculative(&self, py: Python<'_>) -> usize {
+        py.detach(|| self.inner.cancel_all_speculative())
+    }
+
+    fn inspect_scheduler(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        let info = py.detach(|| self.inner.inspect_scheduler());
+        metadata(py, &info)
+    }
+
+    fn active_transient_scope_count(&self) -> usize {
+        self.inner.active_transient_scope_count()
     }
 
     fn trigger(&self, py: Python<'_>, target: String) -> PyResult<NativeRequestHandle> {

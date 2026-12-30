@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use crate::computation::{ComputationDefinition, Invocation, Parameters, ResolvedPortValue, Scope};
 use crate::error::ComputationError;
-use crate::id::{AttemptId, ComputationKey, NodeId, PortName, TargetId};
+use crate::id::{AttemptId, ComputationKey, NodeId, PoolId, PortName, TargetId};
+use crate::policy::Priority;
 use crate::value::ValueEnvelope;
 
 /// Cooperative cancellation token shared between the coordinator and an executing worker.
@@ -84,16 +85,25 @@ pub struct ExecutionContext {
     attempt_id: AttemptId,
     target: TargetId,
     is_provisional: bool,
+    is_transient: bool,
+    is_speculative: bool,
+    pool: PoolId,
+    priority: Priority,
     cancellation: CancellationToken,
     progress: ProgressReporter,
 }
 
 impl ExecutionContext {
     /// Construct a new [`ExecutionContext`].
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         attempt_id: AttemptId,
         target: TargetId,
         is_provisional: bool,
+        is_transient: bool,
+        is_speculative: bool,
+        pool: PoolId,
+        priority: Priority,
         cancellation: CancellationToken,
         progress: ProgressReporter,
     ) -> Self {
@@ -101,6 +111,10 @@ impl ExecutionContext {
             attempt_id,
             target,
             is_provisional,
+            is_transient,
+            is_speculative,
+            pool,
+            priority,
             cancellation,
             progress,
         }
@@ -112,6 +126,10 @@ impl ExecutionContext {
             attempt_id: AttemptId(0),
             target,
             is_provisional: false,
+            is_transient: false,
+            is_speculative: false,
+            pool: PoolId::default(),
+            priority: Priority::Normal,
             cancellation: CancellationToken::new(),
             progress: ProgressReporter::detached(),
         }
@@ -130,6 +148,26 @@ impl ExecutionContext {
     /// Whether this execution is computing a marked provisional preview.
     pub const fn is_provisional(&self) -> bool {
         self.is_provisional
+    }
+
+    /// Whether this execution belongs to an uncommitted transient preview scope (M6).
+    pub const fn is_transient(&self) -> bool {
+        self.is_transient
+    }
+
+    /// Whether this execution was admitted as low-priority speculative prefetch (M6).
+    pub const fn is_speculative(&self) -> bool {
+        self.is_speculative
+    }
+
+    /// Execution pool running this attempt (M6).
+    pub fn pool(&self) -> &PoolId {
+        &self.pool
+    }
+
+    /// Effective demand priority at dispatch time (M6).
+    pub const fn priority(&self) -> Priority {
+        self.priority
     }
 
     /// Check whether cooperative cancellation has been requested for this attempt.
@@ -173,6 +211,10 @@ pub struct ExecutionJob {
     definition: ComputationDefinition,
     computation_key: ComputationKey,
     is_provisional: bool,
+    is_transient: bool,
+    is_speculative: bool,
+    pool: PoolId,
+    priority: Priority,
     cancellation: CancellationToken,
     progress: ProgressReporter,
 }
@@ -182,8 +224,12 @@ impl fmt::Debug for ExecutionJob {
         f.debug_struct("ExecutionJob")
             .field("attempt_id", &self.attempt_id)
             .field("node_id", &self.node_id)
+            .field("pool", &self.pool)
+            .field("priority", &self.priority)
             .field("computation_key", &self.computation_key)
             .field("is_provisional", &self.is_provisional)
+            .field("is_transient", &self.is_transient)
+            .field("is_speculative", &self.is_speculative)
             .field("cancelled", &self.cancellation.is_cancelled())
             .finish_non_exhaustive()
     }
@@ -201,6 +247,10 @@ impl ExecutionJob {
         definition: ComputationDefinition,
         computation_key: ComputationKey,
         is_provisional: bool,
+        is_transient: bool,
+        is_speculative: bool,
+        pool: PoolId,
+        priority: Priority,
         cancellation: CancellationToken,
         progress: ProgressReporter,
     ) -> Self {
@@ -214,9 +264,18 @@ impl ExecutionJob {
             definition,
             computation_key,
             is_provisional,
+            is_transient,
+            is_speculative,
+            pool,
+            priority,
             cancellation,
             progress,
         }
+    }
+
+    pub(crate) fn update_dispatch_metadata(&mut self, priority: Priority, is_speculative: bool) {
+        self.priority = priority;
+        self.is_speculative = is_speculative;
     }
 
     /// Unique [`AttemptId`] allocated by the coordinator.
@@ -244,6 +303,26 @@ impl ExecutionJob {
         self.is_provisional
     }
 
+    /// Whether this job belongs to an uncommitted transient preview scope (M6).
+    pub const fn is_transient(&self) -> bool {
+        self.is_transient
+    }
+
+    /// Whether this job was dispatched as low-priority speculative prefetch (M6).
+    pub const fn is_speculative(&self) -> bool {
+        self.is_speculative
+    }
+
+    /// Named execution pool admitting this job (M6).
+    pub fn pool(&self) -> &PoolId {
+        &self.pool
+    }
+
+    /// Effective demand priority at dispatch time (M6).
+    pub const fn priority(&self) -> Priority {
+        self.priority
+    }
+
     /// Whether cooperative cancellation has already been signaled.
     pub fn is_cancelled(&self) -> bool {
         self.cancellation.is_cancelled()
@@ -269,6 +348,10 @@ impl ExecutionJob {
             self.attempt_id,
             self.target.clone(),
             self.is_provisional,
+            self.is_transient,
+            self.is_speculative,
+            self.pool,
+            self.priority,
             self.cancellation.clone(),
             self.progress.clone(),
         );
@@ -488,15 +571,24 @@ fn worker_loop(shared: &(Mutex<PoolQueue>, Condvar)) {
 
 /// Summary metadata for a job held inside [`ManualExecutor`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct PendingJobInfo {
     /// Attempt identifier of the held job.
     pub attempt_id: AttemptId,
     /// Node identifier being computed.
     pub node_id: NodeId,
+    /// Named execution pool admitting this job (M6).
+    pub pool: PoolId,
+    /// Effective demand priority at dispatch time (M6).
+    pub priority: Priority,
     /// Semantic (or provisional) computation key.
     pub computation_key: ComputationKey,
     /// Whether this job is computing a provisional preview.
     pub is_provisional: bool,
+    /// Whether this job belongs to an uncommitted transient preview scope (M6).
+    pub is_transient: bool,
+    /// Whether this job was dispatched as low-priority speculative prefetch (M6).
+    pub is_speculative: bool,
     /// Whether cooperative cancellation has been signaled on this job.
     pub is_cancelled: bool,
 }
@@ -540,8 +632,12 @@ impl ManualExecutor {
             .map(|(job, _)| PendingJobInfo {
                 attempt_id: job.attempt_id(),
                 node_id: job.node_id().clone(),
+                pool: job.pool().clone(),
+                priority: job.priority(),
                 computation_key: job.computation_key(),
                 is_provisional: job.is_provisional(),
+                is_transient: job.is_transient(),
+                is_speculative: job.is_speculative(),
                 is_cancelled: job.is_cancelled(),
             })
             .collect()

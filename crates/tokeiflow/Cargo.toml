@@ -46,6 +46,14 @@ harness = false
 name = "temporal_benchmarks"
 harness = false
 
+[[bench]]
+name = "scheduling_benchmarks"
+harness = false
+
 [[example]]
 name = "temporal_trial"
+test = true
+
+[[example]]
+name = "scheduling_trial"
 test = true
