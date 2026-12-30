@@ -81,6 +81,11 @@ pub mod id;
 pub mod input;
 pub mod policy;
 pub mod preview;
+mod retention;
+#[cfg(feature = "storage")]
+pub mod storage;
+#[cfg(feature = "storage")]
+pub use storage::{Storage, StorageAdapter, StorageInspection, StorageLease};
 pub mod value;
 
 pub use catalog::{
@@ -108,7 +113,7 @@ pub use executor::{
 pub use explain::{
     BlockReason, EvalOptions, EvaluationExplanation, EvaluationReport, ForceMode, InputChange,
     MissReason, NodeEvaluation, NodeEvaluationStatus, NodePlan, NodePlanStatus, Plan, PlanOutcome,
-    PrunedEdge, ReconsiderationReason, ReuseSource,
+    PrunedEdge, ReconsiderationReason, ReuseSource, StorageIssue,
 };
 pub use graph::{
     ComputationNode, DefinitionSummary, DependencyGraph, EdgeSummary, GraphBuilder,

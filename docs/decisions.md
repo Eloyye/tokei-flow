@@ -59,9 +59,9 @@ The IDs refer to the 84 interview questions. The draft also used Q numbers for p
 |---|---|---|
 | Q26 | Required | Manage target, generation, key, attempt, artifact and plan identities separately as needed. |
 | Q27 | Required | Support per-stage cache policies, including disabled, memory, persistent and combined storage. |
-| Q28 | Deferred | Supply pluggable application storage and a default implementation at M4. |
+| Q28 | Required | M4 provides a Rust storage adapter and a local file store. |
 | Q29 | Required | Pass lightweight references for large payloads and allow small inline results. |
-| Q30 | Deferred | Start persistent retention with budgets, recency, pins and dependency protection. Evaluate cost weighting later. |
+| Q30 | Required | M4 uses byte budgets, recency, pins, leases and dependency protection. Cost weighting remains deferred. |
 | Q31 | Deferred | Add named snapshots and comparisons eventually. Full experiment management is outside scope. |
 | Q32 | Required | Developer-controlled versions determine compatibility. Automated assistance can follow. |
 | Q33 | Required | Default to exact equality. Permit validated stage-specific equivalence rules. |

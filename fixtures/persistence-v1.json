@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "workspace": "restart-v1",
+  "steps": [
+    {"input": 3, "output": 12, "executions": 2},
+    {"input": 3, "output": 12, "executions": 0},
+    {"input": 4, "output": 16, "executions": 2},
+    {"input": 3, "output": 12, "executions": 0}
+  ]
+}

@@ -33,18 +33,31 @@ pub struct PortSpec {
     pub kind: PortKind,
 }
 
-/// Per-computation caching policy for M1 in-memory evaluation.
-///
-/// Designed to extend cleanly to persistent and combined cache policies in M4.
+/// Per-computation caching policy. Durable policies require an attached store
+/// for cross-session reuse. Without one, only the memory tier is available.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CachePolicy {
     /// Store and reuse validated results in the engine's in-memory catalog.
     #[default]
     InMemory,
+    /// Consult durable storage on each evaluation, without catalog residency.
+    Persistent,
+    /// Keep a memory copy and consult durable storage on memory misses.
+    Combined,
     /// Always execute when demanded; do not reuse cached results for this node
     /// (downstream consumers may still prune if the produced output is equivalent).
     Disabled,
+}
+
+impl CachePolicy {
+    pub(crate) const fn persistent(self) -> bool {
+        matches!(self, Self::Persistent | Self::Combined)
+    }
+
+    pub(crate) const fn memory(self) -> bool {
+        matches!(self, Self::InMemory | Self::Combined)
+    }
 }
 
 /// Declared semantic scope of a computation instance.

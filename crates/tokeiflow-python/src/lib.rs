@@ -1,6 +1,8 @@
 //! Synchronous and interactive Python adapter. All decisions, identities and cache state belong to the core.
 mod coordinator;
+mod storage;
 mod value;
+use storage::{Storage, catalog};
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -407,16 +409,20 @@ impl Builder {
         inputs: BTreeMap<String, String>,
         optional: BTreeMap<String, String>,
         output: &str,
-        cache: bool,
+        cache: &str,
     ) -> PyResult<()> {
         let mut definition = ComputationDefinition::builder_with_schema(
             kind.clone(),
             SemanticVersion::new(version.0, version.1, version.2),
             schema(output)?,
         );
-        if !cache {
-            definition = definition.cache_policy(CachePolicy::Disabled);
-        }
+        definition = definition.cache_policy(match cache {
+            "disabled" => CachePolicy::Disabled,
+            "memory" => CachePolicy::InMemory,
+            "persistent" => CachePolicy::Persistent,
+            "combined" => CachePolicy::Combined,
+            _ => return Err(PyValueError::new_err("unknown cache policy")),
+        });
         let mut ports = Vec::new();
         for (specs, requirement) in [(inputs, PortKind::Required), (optional, PortKind::Optional)] {
             for (port, ty) in specs {
@@ -461,10 +467,15 @@ impl Builder {
         Ok(())
     }
 
-    fn build(&mut self) -> PyResult<NativeEngine> {
+    #[pyo3(signature = (storage=None, memory_budget=None))]
+    fn build(
+        &mut self,
+        storage: Option<&Storage>,
+        memory_budget: Option<u64>,
+    ) -> PyResult<NativeEngine> {
         let graph = validate_python_graph(self.inner.take())?;
         Ok(NativeEngine {
-            inner: Engine::new(graph),
+            inner: Engine::with_catalog(graph, catalog(storage, memory_budget)),
             bridge: self.bridge.clone(),
         })
     }
@@ -479,7 +490,9 @@ impl Builder {
         max_event_buffer = 256,
         preview_capacity = 256,
         session_epoch = 1,
-        manual_clock = false
+        manual_clock = false,
+        storage = None,
+        memory_budget = None
     ))]
     fn build_coordinator(
         &mut self,
@@ -492,6 +505,8 @@ impl Builder {
         preview_capacity: usize,
         session_epoch: u64,
         manual_clock: bool,
+        storage: Option<&Storage>,
+        memory_budget: Option<u64>,
     ) -> PyResult<NativeCoordinator> {
         let graph = validate_python_graph(self.inner.take())?;
         self.bridge.state().coordinator_weak = Some(functions_weak);
@@ -505,6 +520,7 @@ impl Builder {
             preview_capacity,
             session_epoch,
             manual_clock,
+            catalog(storage, memory_budget),
         )
     }
 }
@@ -640,6 +656,8 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(is_cancelled, m)?)?;
     m.add_function(wrap_pyfunction!(report_progress, m)?)?;
     m.add_class::<Builder>()?;
+    m.add_class::<Storage>()?;
+    m.add_class::<storage::Lease>()?;
     m.add_class::<State>()?;
     m.add_class::<ResultHandle>()?;
     m.add_class::<ExternalRef>()?;

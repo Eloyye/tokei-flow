@@ -27,7 +27,7 @@ use crate::error::{ComputationError, EvalError, IdentityError};
 use crate::explain::{
     BlockReason, EvalOptions, EvaluationExplanation, EvaluationReport, ForceMode, InputChange,
     MissReason, NodeEvaluation, NodeEvaluationStatus, NodePlan, NodePlanStatus, Plan, PlanOutcome,
-    PrunedEdge, ReconsiderationReason, ReuseSource,
+    PrunedEdge, ReconsiderationReason, ReuseSource, StorageIssue,
 };
 use crate::graph::{
     ComputationNode, DependencyGraph, GraphInspection, GraphNode, PortBinding, TypedNodeRef,
@@ -102,7 +102,13 @@ impl ResolvedNode {
     }
 }
 
-/// Stateful, single-owner incremental computation engine for M1.
+pub(crate) struct Lookup {
+    pub slot: Option<CatalogSlot>,
+    pub from_storage: bool,
+    issue: Option<StorageIssue>,
+}
+
+/// Stateful, single-owner incremental computation engine.
 #[derive(Debug)]
 pub struct Engine {
     graph: DependencyGraph,
@@ -117,6 +123,22 @@ impl Engine {
     /// Construct a new [`Engine`] from a validated [`DependencyGraph`] with an empty [`Catalog`].
     pub fn new(graph: DependencyGraph) -> Self {
         Self::with_catalog(graph, Catalog::new())
+    }
+
+    /// Start with an empty memory tier and an attached durable result cache.
+    #[cfg(feature = "storage")]
+    pub fn with_storage(graph: DependencyGraph, storage: crate::Storage) -> Self {
+        Self::with_catalog(graph, Catalog::with_storage(storage))
+    }
+
+    /// Set the resident result budget in canonical bytes.
+    pub fn set_memory_budget(&mut self, bytes: u64) {
+        self.catalog.set_byte_budget(bytes);
+    }
+
+    /// Protect or release a resident result and its dependency closure.
+    pub fn set_memory_pinned(&mut self, key: ComputationKey, pinned: bool) -> bool {
+        self.catalog.set_pinned(key, pinned)
     }
 
     /// Construct an [`Engine`] from a validated [`DependencyGraph`] and an existing [`Catalog`].
@@ -230,16 +252,15 @@ impl Engine {
     // including upstream nodes shared by multiple branches of a diamond.
     fn check_current_binding(&self, comp: &ComputationNode) -> Option<()> {
         let binding = self.current_bindings.get(&comp.id)?;
-        match self.catalog.get(&binding.computation_key) {
+        let policy = self.graph.definition(&comp.computation)?.cache_policy();
+        match self.cached_slot(binding.computation_key, policy) {
             Some(CatalogSlot::Conflicted(_)) => return None,
             Some(CatalogSlot::Validated(entry))
                 if entry.value.artifact_id() != binding.artifact_id =>
             {
                 return None;
             }
-            None if self.graph.definition(&comp.computation)?.cache_policy()
-                == CachePolicy::InMemory =>
-            {
+            None if policy == CachePolicy::InMemory && self.catalog.byte_budget().is_none() => {
                 return None;
             }
             _ => {}
@@ -335,18 +356,39 @@ impl Engine {
     /// Authoritative inputs are never deleted or modified.
     pub fn invalidate_node(&mut self, node: impl Into<NodeId>) -> Result<usize, EvalError> {
         let node_id = node.into();
-        if self.graph.node(&node_id).is_none() {
+        let Some(node) = self.graph.node(&node_id) else {
             return Err(EvalError::UnknownNode { node: node_id });
-        }
-        self.current_bindings.remove(&node_id);
-        Ok(self.catalog.invalidate_node(&node_id))
+        };
+        let removed = std::collections::BTreeSet::new();
+        #[cfg(feature = "storage")]
+        let removed = if let Some(store) = &self.catalog.storage {
+            store
+                .invalidate_node(node.workspace(), &node_id)
+                .map_err(|_| EvalError::StorageInvalidation)?
+        } else {
+            removed
+        };
+        self.current_bindings.remove(node.id());
+        Ok(self.catalog.discard_node(&node_id, removed))
     }
 
-    /// Remove a specific [`ComputationKey`] (validated or conflicted) from the catalog.
+    /// Discard a key in both tiers. Returns false if absent or if the durable
+    /// commit failed, in which case the store records a diagnostic.
     pub fn invalidate_key(&mut self, key: &ComputationKey) -> bool {
+        #[cfg(feature = "storage")]
+        let durable = if let Some(store) = &self.catalog.storage {
+            let Ok(removed) = store.invalidate(*key) else {
+                return false;
+            };
+            removed
+        } else {
+            false
+        };
+        #[cfg(not(feature = "storage"))]
+        let durable = false;
         self.current_bindings
             .retain(|_, binding| &binding.computation_key != key);
-        self.catalog.invalidate_key(key)
+        self.catalog.invalidate_key(key) || durable
     }
 
     /// Clear all in-memory cached entries and bindings (authoritative inputs are preserved).
@@ -403,7 +445,7 @@ impl Engine {
         };
 
         self.catalog
-            .record(entry)
+            .retain_result(entry, false, def.cache_policy())
             .map_err(|conflict| EvalError::ConflictingEvidence {
                 node: node_id,
                 computation_key: conflict.computation_key,
@@ -713,6 +755,68 @@ impl Engine {
         }
     }
 
+    // Planning and read-only inspection consult only local evidence and
+    // in-process conflict markers. Never contact a storage adapter here.
+    pub(crate) fn cached_slot(
+        &self,
+        key: ComputationKey,
+        policy: CachePolicy,
+    ) -> Option<CatalogSlot> {
+        #[cfg(feature = "storage")]
+        if policy.persistent()
+            && let Some(store) = &self.catalog.storage
+            && let Some(conflict) = store.conflict(key)
+        {
+            return Some(CatalogSlot::Conflicted(conflict));
+        }
+        match self.catalog.get(&key) {
+            Some(CatalogSlot::Validated(_)) if policy == CachePolicy::Persistent => None,
+            slot => slot.cloned(),
+        }
+    }
+
+    pub(crate) fn lookup(&self, key: ComputationKey, def: &ComputationDefinition) -> Lookup {
+        let policy = def.cache_policy();
+        let slot = self.cached_slot(key, policy);
+        if slot.is_some() || !policy.persistent() {
+            return Lookup {
+                slot,
+                from_storage: false,
+                issue: None,
+            };
+        }
+        #[cfg(feature = "storage")]
+        if let Some(store) = &self.catalog.storage {
+            let result = store.lookup(key).and_then(|slot| {
+                if let Some(CatalogSlot::Validated(entry)) = &slot
+                    && validate_output(&entry.origin_target.node, def, &entry.value).ok()
+                        != Some(entry.equivalence_digest)
+                {
+                    store.report(key, StorageIssue::Corrupt);
+                    return Err(StorageIssue::Corrupt);
+                }
+                Ok(slot)
+            });
+            return match result {
+                Ok(slot) => Lookup {
+                    slot,
+                    from_storage: true,
+                    issue: None,
+                },
+                Err(issue) => Lookup {
+                    slot: None,
+                    from_storage: false,
+                    issue: Some(issue),
+                },
+            };
+        }
+        Lookup {
+            slot: None,
+            from_storage: false,
+            issue: Some(StorageIssue::NotConfigured),
+        }
+    }
+
     fn plan_computation_node(
         &self,
         comp: &ComputationNode,
@@ -739,7 +843,8 @@ impl Engine {
             ),
             AggregateReadiness::Ready => {
                 let key = compute_computation_key(comp, def, &inspection.dependencies);
-                let slot = self.catalog.get(&key);
+                let cached = self.cached_slot(key, def.cache_policy());
+                let slot = cached.as_ref();
                 let reuse_input = build_reuse_check_input(
                     def,
                     comp,
@@ -778,7 +883,13 @@ impl Engine {
                         )
                     }
                     ReuseCheckOutcome::Miss(miss_cause) => {
-                        let miss_reason = map_miss_reason(miss_cause, prior.is_none());
+                        let miss_reason = if def.cache_policy().persistent()
+                            && miss_cause == ReuseMissCause::NotInCatalog
+                        {
+                            MissReason::Storage(StorageIssue::Unchecked)
+                        } else {
+                            map_miss_reason(miss_cause, prior.is_none())
+                        };
                         let reconsideration = classify_reconsideration(
                             prior.is_none(),
                             force_this,
@@ -821,7 +932,8 @@ impl Engine {
             )),
             AggregateReadiness::Ready => {
                 let key = compute_computation_key(comp, def, &inspection.dependencies);
-                let slot = self.catalog.get(&key);
+                let lookup = self.lookup(key, def);
+                let slot = lookup.slot.as_ref();
                 let reuse_input = build_reuse_check_input(
                     def,
                     comp,
@@ -839,14 +951,16 @@ impl Engine {
                         ResolvedNode::Blocked,
                     )),
                     ReuseCheckOutcome::Reuse => {
-                        let Some(CatalogSlot::Validated(entry)) = slot.cloned() else {
+                        let Some(CatalogSlot::Validated(entry)) = lookup.slot else {
                             unreachable!("ReuseCheckOutcome::Reuse requires validated slot");
                         };
+                        self.catalog.reused(&entry, def.cache_policy());
                         Ok(self.apply_reused_entry(
                             comp,
                             def,
                             key,
                             *entry,
+                            lookup.from_storage,
                             prior.as_ref(),
                             inspection,
                             force_this,
@@ -857,7 +971,14 @@ impl Engine {
                         target_id,
                         def,
                         key,
-                        miss_cause,
+                        if force_this {
+                            MissReason::ForcedRecomputation
+                        } else {
+                            lookup.issue.map_or_else(
+                                || map_miss_reason(miss_cause, prior.is_none()),
+                                MissReason::Storage,
+                            )
+                        },
                         prior.as_ref(),
                         inspection,
                         reuse_input,
@@ -874,11 +995,16 @@ impl Engine {
         def: &ComputationDefinition,
         key: ComputationKey,
         entry: CatalogEntry,
+        from_storage: bool,
         prior: Option<&NodeBinding>,
         inspection: PortInspection,
         force_this: bool,
     ) -> (NodeEvaluationStatus, ResolvedNode) {
-        let source = determine_reuse_source(prior, &entry, comp);
+        let source = if from_storage {
+            ReuseSource::Persistent
+        } else {
+            determine_reuse_source(prior, &entry, comp)
+        };
         let reconsideration = classify_reconsideration(
             prior.is_none(),
             force_this,
@@ -930,13 +1056,12 @@ impl Engine {
         target_id: &TargetId,
         def: &ComputationDefinition,
         key: ComputationKey,
-        miss_cause: ReuseMissCause,
+        miss_reason: MissReason,
         prior: Option<&NodeBinding>,
         inspection: PortInspection,
         reuse_input: ReuseCheckInput,
     ) -> Result<(NodeEvaluationStatus, ResolvedNode), EvalError> {
         let force_this = reuse_input.force_recompute;
-        let miss_reason = map_miss_reason(miss_cause, prior.is_none());
         let reconsideration = classify_reconsideration(
             prior.is_none(),
             force_this,
@@ -983,7 +1108,7 @@ impl Engine {
             prev.equivalence_contract == equiv_contract && prev.equivalence_digest == equiv_digest
         });
 
-        if def.cache_policy() == CachePolicy::InMemory || self.catalog.get(&key).is_some() {
+        if def.cache_policy() != CachePolicy::Disabled || self.catalog.get(&key).is_some() {
             let entry = CatalogEntry {
                 computation_key: key,
                 workspace: comp.workspace.clone(),
@@ -999,7 +1124,10 @@ impl Engine {
             };
 
             let repair = needs_provenance_repair(reuse_input);
-            if let Err(conflict) = self.catalog.record_recomputed(entry, repair) {
+            if let Err(conflict) = self
+                .catalog
+                .retain_result(entry, repair, def.cache_policy())
+            {
                 return Ok((
                     NodeEvaluationStatus::Conflicted {
                         computation_key: conflict.computation_key,
@@ -1587,7 +1715,7 @@ pub(crate) fn build_reuse_check_input(
     slot: Option<&CatalogSlot>,
     force_recompute: bool,
 ) -> ReuseCheckInput {
-    let cache_enabled = def.cache_policy() == CachePolicy::InMemory;
+    let cache_enabled = def.cache_policy() != CachePolicy::Disabled;
     match slot {
         None => ReuseCheckInput {
             cache_enabled,
@@ -1838,7 +1966,12 @@ fn encode_plan_step(
     status: &NodePlanStatus,
 ) {
     enc.write_tag(0x20);
-    enc.write_bool(def.cache_policy() == CachePolicy::InMemory);
+    match def.cache_policy() {
+        CachePolicy::InMemory => enc.write_bool(true),
+        CachePolicy::Disabled => enc.write_bool(false),
+        CachePolicy::Persistent => enc.write_u8(2),
+        CachePolicy::Combined => enc.write_u8(3),
+    }
     enc.write_map_header(comp.bindings.len());
     for (port, binding) in &comp.bindings {
         enc.write_str(port.as_str());
