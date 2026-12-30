@@ -267,6 +267,74 @@ impl fmt::Display for AttemptId {
     }
 }
 
+/// Session epoch paired with [`Generation`] to isolate publication authority
+/// across coordinator restarts or workspace session resets (RFC 0001 §5).
+///
+/// Never participates in [`ComputationKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SessionEpoch(pub u64);
+
+impl Default for SessionEpoch {
+    fn default() -> Self {
+        Self(1)
+    }
+}
+
+impl SessionEpoch {
+    /// Return the next monotonic session epoch.
+    pub const fn next(self) -> Self {
+        Self(self.0.saturating_add(1))
+    }
+
+    /// Underlying numeric counter.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for SessionEpoch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "epoch:{}", self.0)
+    }
+}
+
+/// Unique identifier for one reactive consumer subscription.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SubscriptionId(pub u64);
+
+impl SubscriptionId {
+    /// Underlying numeric counter.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for SubscriptionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sub:{}", self.0)
+    }
+}
+
+/// Unique identifier for one synchronous or asynchronous evaluation request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct RequestId(pub u64);
+
+impl RequestId {
+    /// Underlying numeric counter.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for RequestId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "req:{}", self.0)
+    }
+}
+
 /// Fixed-size 256-bit persistent cryptographic digest (BLAKE3).
 ///
 /// Immune to process-local hash randomization and platform endianness

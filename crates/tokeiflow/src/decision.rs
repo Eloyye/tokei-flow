@@ -314,6 +314,257 @@ pub fn aggregate_node_propagation(edges: &[EdgePropagation]) -> NodePropagation 
     }
 }
 
+/// Inputs to the pure M3 publication authority predicate (RFC 0001 §5).
+///
+/// Governs whether a completed computation attempt may become the target's
+/// authoritative current binding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PublicationCheckInput {
+    /// Whether the attempt's [`crate::SessionEpoch`] matches the coordinator's active epoch.
+    pub epoch_matches: bool,
+    /// Whether the attempt's [`crate::Generation`] matches the target's current desired generation.
+    pub generation_matches: bool,
+    /// Whether the attempt's [`crate::ComputationKey`] matches the target's current desired key.
+    pub key_matches: bool,
+    /// Whether the attempt is the authorized active attempt for this target/generation.
+    pub attempt_matches: bool,
+    /// Whether the attempt was explicitly cancelled.
+    pub is_cancelled: bool,
+    /// Whether the attempt ran with provisional/preview inputs (never promotable to current).
+    pub is_provisional: bool,
+    /// Whether the output passed schema and equivalence validation.
+    pub output_valid: bool,
+    /// Whether recording the output triggered a deterministic evidence conflict.
+    pub has_conflict: bool,
+}
+
+/// Verdict deciding whether a completed attempt may publish as a target's current result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PublicationDecision {
+    /// Attempt is authorized to publish as the target's validated current binding.
+    PublishCurrent,
+    /// Rejected because the attempt was explicitly cancelled.
+    RejectedCancelled,
+    /// Rejected because a provisional preview can never publish as current.
+    RejectedProvisional,
+    /// Rejected because the output failed schema or equivalence validation.
+    RejectedInvalidOutput,
+    /// Rejected because the output conflicted with existing evidence for the same key.
+    RejectedConflict,
+    /// Rejected because the attempt belongs to a different session epoch.
+    RejectedStaleEpoch,
+    /// Rejected because the target advanced to a newer generation (e.g. edit or undo).
+    RejectedStaleGeneration,
+    /// Rejected because the target's desired computation key no longer matches.
+    RejectedKeyMismatch,
+    /// Rejected because another attempt owns the target's active execution.
+    RejectedAttemptMismatch,
+}
+
+/// Decide whether a completed attempt is authorized to publish as a target's current result.
+///
+/// Key invariants (verified by Kani):
+/// - [`PublicationDecision::PublishCurrent`] is returned if and only if epoch, generation,
+///   computation key, and attempt all match, the attempt is neither cancelled nor provisional,
+///   and the output is valid and conflict-free.
+/// - Explicitly cancelled attempts NEVER publish as current.
+/// - Provisional previews NEVER publish as current (a provisional label can never simply be removed).
+/// - Stale generations (including `A -> B -> A` late completions) NEVER publish as current.
+pub const fn evaluate_publication_authority(input: PublicationCheckInput) -> PublicationDecision {
+    if input.is_cancelled {
+        return PublicationDecision::RejectedCancelled;
+    }
+    if input.is_provisional {
+        return PublicationDecision::RejectedProvisional;
+    }
+    if !input.output_valid {
+        return PublicationDecision::RejectedInvalidOutput;
+    }
+    if input.has_conflict {
+        return PublicationDecision::RejectedConflict;
+    }
+    if !input.epoch_matches {
+        return PublicationDecision::RejectedStaleEpoch;
+    }
+    if !input.generation_matches {
+        return PublicationDecision::RejectedStaleGeneration;
+    }
+    if !input.key_matches {
+        return PublicationDecision::RejectedKeyMismatch;
+    }
+    if !input.attempt_matches {
+        return PublicationDecision::RejectedAttemptMismatch;
+    }
+    PublicationDecision::PublishCurrent
+}
+
+/// Inputs to the pure M3 preview eligibility predicate (RFC 0001 §5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct PreviewEligibilityInput {
+    /// Whether the consumer requested `ReadMode::Preview` (`false` for strict reads/exports).
+    pub preview_mode_requested: bool,
+    /// Whether the target declared an explicit preview rule covering the stale port(s).
+    pub preview_rule_enabled: bool,
+    /// Whether the stale upstream state (pending/running or failed) is allowed by the rule.
+    pub upstream_state_eligible: bool,
+    /// Whether prior validated evidence exists for the stale upstream.
+    pub prior_evidence_exists: bool,
+    /// Whether the prior validated evidence is free of deterministic conflicts.
+    pub prior_not_conflicted: bool,
+    /// Whether workspace boundaries match.
+    pub workspace_matches: bool,
+    /// Whether semantic scope/view/selection compatibility matches.
+    pub scope_matches: bool,
+    /// Whether schema, model/kind, version, and equivalence contract match.
+    pub schema_and_contract_matches: bool,
+    /// Whether all non-previewed required ports are satisfied with current inputs.
+    pub other_ports_ready: bool,
+}
+
+/// Verdict deciding whether a consumer may receive a marked provisional preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PreviewEligibility {
+    /// Eligible to serve or compute a marked provisional preview (never current).
+    EligibleProvisional,
+    /// Strict reads/exports never receive provisional previews.
+    IneligibleStrictMode,
+    /// No explicit opt-in preview rule covers this target or upstream state.
+    IneligibleNoRule,
+    /// Missing, conflicted, or incompatible prior evidence, or other required inputs unavailable.
+    IneligibleEvidence,
+}
+
+/// Decide whether a consumer may receive a provisional preview using prior validated evidence.
+///
+/// Key invariants (verified by Kani):
+/// - Strict mode (`preview_mode_requested == false`) ALWAYS returns `IneligibleStrictMode`.
+/// - Conflicted, incompatible, or missing prior evidence NEVER yields `EligibleProvisional`.
+/// - `EligibleProvisional` holds if and only if every compatibility and policy check passes.
+pub const fn evaluate_preview_eligibility(input: PreviewEligibilityInput) -> PreviewEligibility {
+    if !input.preview_mode_requested {
+        return PreviewEligibility::IneligibleStrictMode;
+    }
+    if !input.preview_rule_enabled || !input.upstream_state_eligible {
+        return PreviewEligibility::IneligibleNoRule;
+    }
+    if input.prior_evidence_exists
+        && input.prior_not_conflicted
+        && input.workspace_matches
+        && input.scope_matches
+        && input.schema_and_contract_matches
+        && input.other_ports_ready
+    {
+        PreviewEligibility::EligibleProvisional
+    } else {
+        PreviewEligibility::IneligibleEvidence
+    }
+}
+
+/// Inputs to the pure M3 failure-retry eligibility predicate (RFC 0001 §5, Q42, A15).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RetryCheckInput {
+    /// Whether the caller explicitly requested a retry.
+    pub explicit_caller_retry: bool,
+    /// Whether the recorded failure is explicitly marked as a safe temporary failure.
+    pub failure_is_retryable: bool,
+    /// Whether automatic retries remain under the configured retry budget.
+    pub auto_retries_remaining: bool,
+    /// Whether a compatible attempt is already queued or running for this key.
+    pub active_attempt_exists: bool,
+    /// Whether this computation key is quarantined due to deterministic conflict.
+    pub is_conflicted: bool,
+    /// Whether active demand exists for this computation.
+    pub has_demand: bool,
+}
+
+/// Verdict deciding how to handle a failed computation on automatic failure or explicit retry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RetryDecision {
+    /// Start exactly one new execution attempt.
+    StartNewAttempt,
+    /// Attach to the already-active compatible attempt instead of starting a second one.
+    CoalesceWithActive,
+    /// Preserve the failure state without starting work.
+    KeepFailed,
+    /// Key is quarantined by conflict; explicit invalidation is required before retrying.
+    BlockedByConflict,
+}
+
+/// Decide whether a failed computation should start a new attempt, coalesce, or stay failed.
+///
+/// Key invariants (verified by Kani):
+/// - Quarantined conflicts always block retries (`BlockedByConflict`).
+/// - Non-retryable failures never auto-retry without an explicit caller retry.
+/// - When an active compatible attempt already exists, callers coalesce (`CoalesceWithActive`)
+///   so an explicit retry starts at most one new attempt (A15).
+pub const fn evaluate_retry_eligibility(input: RetryCheckInput) -> RetryDecision {
+    if input.is_conflicted {
+        return RetryDecision::BlockedByConflict;
+    }
+    let allowed = input.explicit_caller_retry
+        || (input.failure_is_retryable && input.auto_retries_remaining && input.has_demand);
+    if !allowed {
+        return RetryDecision::KeepFailed;
+    }
+    if input.active_attempt_exists {
+        RetryDecision::CoalesceWithActive
+    } else {
+        RetryDecision::StartNewAttempt
+    }
+}
+
+/// Inputs to the pure M3 artifact-retention predicate on attempt completion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RetentionCheckInput {
+    /// Whether the produced output passed schema and equivalence validation.
+    pub output_valid: bool,
+    /// Whether the computation's cache policy permits in-memory caching.
+    pub cache_enabled: bool,
+    /// Whether the attempt used provisional inputs (preview-only).
+    pub is_provisional: bool,
+    /// Whether the attempt was explicitly cancelled.
+    pub is_cancelled: bool,
+    /// Whether the attempt retains permission to store validated evidence
+    /// (still active OR superseded under `SupersessionPolicy::CompleteForReuse`).
+    pub retention_permitted: bool,
+}
+
+/// Where (if anywhere) a completed attempt's validated artifact may be retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RetentionDecision {
+    /// Record into the authoritative validated in-memory catalog.
+    RetainInCatalog,
+    /// Record into the separate, bounded provisional preview cache only.
+    RetainInPreviewCache,
+    /// Discard the output without caching it.
+    Discard,
+}
+
+/// Decide whether a completed attempt's output may be retained in the catalog,
+/// preview cache, or discarded.
+///
+/// Key invariants (verified by Kani):
+/// - Cancelled or invalid outputs are NEVER retained anywhere.
+/// - Provisional outputs NEVER enter the authoritative [`crate::Catalog`].
+/// - Authoritative catalog retention requires valid, non-cancelled, non-provisional,
+///   cache-enabled output with retention permission.
+pub const fn evaluate_retention_authority(input: RetentionCheckInput) -> RetentionDecision {
+    if !input.output_valid || input.is_cancelled || !input.retention_permitted {
+        return RetentionDecision::Discard;
+    }
+    if input.is_provisional {
+        RetentionDecision::RetainInPreviewCache
+    } else if input.cache_enabled {
+        RetentionDecision::RetainInCatalog
+    } else {
+        RetentionDecision::Discard
+    }
+}
+
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
@@ -487,6 +738,162 @@ mod kani_proofs {
             assert_eq!(agg, NodePropagation::MustReconsider);
         }
     }
+
+    /// Proof 6 (M3): Only the desired, eligible attempt can publish as current.
+    ///
+    /// Covers complete symbolic domain over generation, epoch, key, attempt,
+    /// cancellation, provisional preview, output validity, and conflict states,
+    /// and proves reachability of the valid `PublishCurrent` path.
+    #[kani::proof]
+    fn prove_publication_authority_soundness() {
+        let input = PublicationCheckInput {
+            epoch_matches: kani::any(),
+            generation_matches: kani::any(),
+            key_matches: kani::any(),
+            attempt_matches: kani::any(),
+            is_cancelled: kani::any(),
+            is_provisional: kani::any(),
+            output_valid: kani::any(),
+            has_conflict: kani::any(),
+        };
+        let decision = evaluate_publication_authority(input);
+
+        if input.is_cancelled {
+            assert_eq!(decision, PublicationDecision::RejectedCancelled);
+        }
+        if input.is_provisional {
+            assert_ne!(decision, PublicationDecision::PublishCurrent);
+        }
+        if !input.epoch_matches
+            || !input.generation_matches
+            || !input.key_matches
+            || !input.attempt_matches
+            || !input.output_valid
+            || input.has_conflict
+        {
+            assert_ne!(decision, PublicationDecision::PublishCurrent);
+        }
+
+        let all_authorized = input.epoch_matches
+            && input.generation_matches
+            && input.key_matches
+            && input.attempt_matches
+            && !input.is_cancelled
+            && !input.is_provisional
+            && input.output_valid
+            && !input.has_conflict;
+        assert_eq!(
+            decision == PublicationDecision::PublishCurrent,
+            all_authorized
+        );
+        kani::cover!(decision == PublicationDecision::PublishCurrent);
+    }
+
+    /// Proof 7 (M3): Strict reads never receive provisional previews, and previews
+    /// require explicit opt-in rules plus non-conflicted compatible prior evidence.
+    #[kani::proof]
+    fn prove_preview_eligibility_soundness() {
+        let input = PreviewEligibilityInput {
+            preview_mode_requested: kani::any(),
+            preview_rule_enabled: kani::any(),
+            upstream_state_eligible: kani::any(),
+            prior_evidence_exists: kani::any(),
+            prior_not_conflicted: kani::any(),
+            workspace_matches: kani::any(),
+            scope_matches: kani::any(),
+            schema_and_contract_matches: kani::any(),
+            other_ports_ready: kani::any(),
+        };
+        let decision = evaluate_preview_eligibility(input);
+
+        if !input.preview_mode_requested {
+            assert_eq!(decision, PreviewEligibility::IneligibleStrictMode);
+        }
+        if !input.prior_not_conflicted {
+            assert_ne!(decision, PreviewEligibility::EligibleProvisional);
+        }
+
+        let all_ok = input.preview_mode_requested
+            && input.preview_rule_enabled
+            && input.upstream_state_eligible
+            && input.prior_evidence_exists
+            && input.prior_not_conflicted
+            && input.workspace_matches
+            && input.scope_matches
+            && input.schema_and_contract_matches
+            && input.other_ports_ready;
+        assert_eq!(decision == PreviewEligibility::EligibleProvisional, all_ok);
+        kani::cover!(decision == PreviewEligibility::EligibleProvisional);
+    }
+
+    /// Proof 8 (M3): Non-retryable failures stay failed unless explicitly retried,
+    /// conflicts block retries, and active attempts coalesce rather than duplicating work.
+    #[kani::proof]
+    fn prove_retry_eligibility_soundness() {
+        let input = RetryCheckInput {
+            explicit_caller_retry: kani::any(),
+            failure_is_retryable: kani::any(),
+            auto_retries_remaining: kani::any(),
+            active_attempt_exists: kani::any(),
+            is_conflicted: kani::any(),
+            has_demand: kani::any(),
+        };
+        let decision = evaluate_retry_eligibility(input);
+
+        if input.is_conflicted {
+            assert_eq!(decision, RetryDecision::BlockedByConflict);
+        }
+        if !input.explicit_caller_retry && !input.failure_is_retryable {
+            assert_ne!(decision, RetryDecision::StartNewAttempt);
+            assert_ne!(decision, RetryDecision::CoalesceWithActive);
+        }
+        if input.active_attempt_exists {
+            assert_ne!(decision, RetryDecision::StartNewAttempt);
+        }
+
+        let should_start = !input.is_conflicted
+            && !input.active_attempt_exists
+            && (input.explicit_caller_retry
+                || (input.failure_is_retryable
+                    && input.auto_retries_remaining
+                    && input.has_demand));
+        assert_eq!(decision == RetryDecision::StartNewAttempt, should_start);
+        kani::cover!(decision == RetryDecision::StartNewAttempt);
+        kani::cover!(decision == RetryDecision::CoalesceWithActive);
+    }
+
+    /// Proof 9 (M3): Cancelled or invalid outputs are never retained, and provisional
+    /// preview outputs never enter the authoritative validated catalog.
+    #[kani::proof]
+    fn prove_retention_authority_soundness() {
+        let input = RetentionCheckInput {
+            output_valid: kani::any(),
+            cache_enabled: kani::any(),
+            is_provisional: kani::any(),
+            is_cancelled: kani::any(),
+            retention_permitted: kani::any(),
+        };
+        let decision = evaluate_retention_authority(input);
+
+        if !input.output_valid || input.is_cancelled || !input.retention_permitted {
+            assert_eq!(decision, RetentionDecision::Discard);
+        }
+        if input.is_provisional {
+            assert_ne!(decision, RetentionDecision::RetainInCatalog);
+        }
+        if decision == RetentionDecision::RetainInCatalog {
+            assert!(
+                input.output_valid
+                    && input.cache_enabled
+                    && !input.is_provisional
+                    && !input.is_cancelled
+                    && input.retention_permitted
+            );
+        }
+        kani::cover!(decision == RetentionDecision::RetainInCatalog);
+        kani::cover!(decision == RetentionDecision::RetainInPreviewCache);
+        kani::cover!(decision == RetentionDecision::Discard);
+    }
 }
 
 #[cfg(test)]
@@ -608,5 +1015,138 @@ mod tests {
                 NodePropagation::MustReconsider
             );
         }
+    }
+
+    #[test]
+    fn exhaustive_m3_publication_and_preview_truth_tables() {
+        // Publication authority: all 2^8 = 256 states.
+        let mut published_count = 0usize;
+        for mask in 0u16..(1u16 << 8) {
+            let b = |i: u16| (mask & (1 << i)) != 0;
+            let input = PublicationCheckInput {
+                epoch_matches: b(0),
+                generation_matches: b(1),
+                key_matches: b(2),
+                attempt_matches: b(3),
+                is_cancelled: b(4),
+                is_provisional: b(5),
+                output_valid: b(6),
+                has_conflict: b(7),
+            };
+            let decision = evaluate_publication_authority(input);
+            let expected = input.epoch_matches
+                && input.generation_matches
+                && input.key_matches
+                && input.attempt_matches
+                && !input.is_cancelled
+                && !input.is_provisional
+                && input.output_valid
+                && !input.has_conflict;
+            assert_eq!(decision == PublicationDecision::PublishCurrent, expected);
+            if decision == PublicationDecision::PublishCurrent {
+                published_count += 1;
+            }
+        }
+        assert_eq!(published_count, 1);
+
+        // Preview eligibility: all 2^9 = 512 states.
+        let mut eligible_count = 0usize;
+        for mask in 0u16..(1u16 << 9) {
+            let b = |i: u16| (mask & (1 << i)) != 0;
+            let input = PreviewEligibilityInput {
+                preview_mode_requested: b(0),
+                preview_rule_enabled: b(1),
+                upstream_state_eligible: b(2),
+                prior_evidence_exists: b(3),
+                prior_not_conflicted: b(4),
+                workspace_matches: b(5),
+                scope_matches: b(6),
+                schema_and_contract_matches: b(7),
+                other_ports_ready: b(8),
+            };
+            let decision = evaluate_preview_eligibility(input);
+            if !input.preview_mode_requested {
+                assert_eq!(decision, PreviewEligibility::IneligibleStrictMode);
+            }
+            let expected = mask == (1u16 << 9) - 1;
+            assert_eq!(
+                decision == PreviewEligibility::EligibleProvisional,
+                expected
+            );
+            if decision == PreviewEligibility::EligibleProvisional {
+                eligible_count += 1;
+            }
+        }
+        assert_eq!(eligible_count, 1);
+    }
+
+    #[test]
+    fn exhaustive_m3_retry_and_retention_truth_tables() {
+        // Retry eligibility: all 2^6 = 64 states.
+        let mut start_count = 0usize;
+        let mut coalesce_count = 0usize;
+        for mask in 0u8..(1u8 << 6) {
+            let b = |i: u8| (mask & (1 << i)) != 0;
+            let input = RetryCheckInput {
+                explicit_caller_retry: b(0),
+                failure_is_retryable: b(1),
+                auto_retries_remaining: b(2),
+                active_attempt_exists: b(3),
+                is_conflicted: b(4),
+                has_demand: b(5),
+            };
+            let decision = evaluate_retry_eligibility(input);
+            if input.is_conflicted {
+                assert_eq!(decision, RetryDecision::BlockedByConflict);
+            }
+            let allowed = !input.is_conflicted
+                && (input.explicit_caller_retry
+                    || (input.failure_is_retryable
+                        && input.auto_retries_remaining
+                        && input.has_demand));
+            assert_eq!(
+                decision == RetryDecision::StartNewAttempt,
+                allowed && !input.active_attempt_exists
+            );
+            assert_eq!(
+                decision == RetryDecision::CoalesceWithActive,
+                allowed && input.active_attempt_exists
+            );
+            if decision == RetryDecision::StartNewAttempt {
+                start_count += 1;
+            }
+            if decision == RetryDecision::CoalesceWithActive {
+                coalesce_count += 1;
+            }
+        }
+        assert!(start_count > 0 && coalesce_count > 0);
+
+        // Retention authority: all 2^5 = 32 states.
+        let mut catalog_count = 0usize;
+        let mut preview_count = 0usize;
+        for mask in 0u8..(1u8 << 5) {
+            let b = |i: u8| (mask & (1 << i)) != 0;
+            let input = RetentionCheckInput {
+                output_valid: b(0),
+                cache_enabled: b(1),
+                is_provisional: b(2),
+                is_cancelled: b(3),
+                retention_permitted: b(4),
+            };
+            let decision = evaluate_retention_authority(input);
+            if input.is_provisional {
+                assert_ne!(decision, RetentionDecision::RetainInCatalog);
+            }
+            if input.is_cancelled || !input.output_valid || !input.retention_permitted {
+                assert_eq!(decision, RetentionDecision::Discard);
+            }
+            match decision {
+                RetentionDecision::RetainInCatalog => catalog_count += 1,
+                RetentionDecision::RetainInPreviewCache => preview_count += 1,
+                RetentionDecision::Discard => {}
+            }
+        }
+        assert_eq!(catalog_count, 1);
+        assert_eq!(preview_count, 2);
     }
 }

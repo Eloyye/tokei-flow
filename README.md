@@ -1,8 +1,8 @@
 # TokeiFlow
 
-TokeiFlow is an embeddable, incremental computation engine in Rust with a synchronous Python interface designed for interactive video analysis applications. When an operator edits inputs, TokeiFlow determines which derived results remain valid, recomputes only the necessary dependency closure on demand, prunes propagation on equivalent intermediate outputs, recovers compatible historical results after undo, and explains every decision in structured form.
+TokeiFlow is an embeddable, incremental and interactive computation engine in Rust with synchronous and `asyncio`-compatible Python bindings designed for interactive video analysis applications. When an operator edits inputs, TokeiFlow determines which derived results remain valid, recomputes only the necessary dependency closure on demand or via concurrent host workers, coalesces compatible requests, guards publication with session epochs and generations, serves opt-in provisional previews without contaminating strict exports, prunes propagation on equivalent intermediate outputs, recovers compatible historical results after undo, and explains every decision in structured form.
 
-**M2 implemented · Linux x86-64 verified · macOS arm64 verification pending · RFC 0001 revision 0.2**
+**M3 interactive MVP implemented · RFC 0001 revision 0.2**
 
 ## Python quick start
 
@@ -13,10 +13,11 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
 python -I python/examples/basic_incremental.py
+python -I python/examples/two_stage_trial.py
 python -I python/examples/basic_incremental.py --export | tokeiflow inspect - --target C
 ```
 
-The example computes 25, updates one input to get 29 and restores 25 from history with zero executions. The last command shows the part of the graph needed for C. See the [M2 guide and handoff](docs/milestones/M2-python.md) for explicit registration, decorators, external references, exceptions, packaging and verification.
+`basic_incremental.py` demonstrates M2 synchronous incremental evaluation (25 → 29 → 25 with zero executions on undo), while `two_stage_trial.py` demonstrates the M3 interactive `Coordinator` across ball flights and automatic events (shared provisional previews, bounce isolation, strict export isolation, clean verification, and historical undo). See the [M3 interactive guide](docs/milestones/M3-interactive.md) and [M2 Python guide](docs/milestones/M2-python.md) for full Rust/Python API details.
 
 ## Rust core
 
@@ -27,25 +28,30 @@ The standalone Rust core crate lives in [`crates/tokeiflow`](crates/tokeiflow/Ca
 - **Persistent-ready exact identity** (`ComputationKey`, `ArtifactId`, `PlanId`): versioned, prefix-free, domain-separated BLAKE3 encoding; exact IEEE-754 finite bits by default (rejecting `NaN`); explicit opt-in versioned canonicalizers (`EquivalenceContract::Canonicalized`); conflict quarantine when differing outputs share a deterministic key (M0-Q2).
 - **Four-state optional inputs** (`InputState`): strictly distinguishes `Available`, `IntentionallyAbsent`, `Unavailable`, and `Failed` without collapsing unavailable or failed evidence into intentional absence.
 - **Side-effect-free planning & demand-driven evaluation** (`Engine::plan`, `Engine::evaluate`): immutable `&self` planning with deferred downstream decisions and zero algorithm execution; synchronous evaluation over reachable nodes only; change pruning; in-memory historical reuse; structured typed explanations (`Plan`, `EvaluationExplanation`, optional `serde` export).
+- **Authoritative interactive coordinator (M3)** (`Coordinator`, `ExecutionAdapter`, `RequestHandle`, `Subscription`, `PreviewCache`): concurrent host workers, reactive subscriptions, `std::future::Future` support, bounded work sharing/coalescing, cooperative cancellation and `CompleteForReuse` supersession, session-epoch + generation publication authority, separate bounded provisional preview cache with strict read isolation, bounded auto-retry and explicit retry coalescing, all five execution policies (`Immediate`, `OnDemand`, `Manual`, `LatestOnly`, `Debounced`), and non-mutating clean verification (`verify_clean`).
 
-M2 is an internal engineering milestone. Interactive coordination and previews are scheduled for M3, the first usable MVP. Persistence and temporal coverage are conditional later milestones.
+M3 completes the first usable MVP. Persistence (M4), temporal coverage (M5), and later capabilities (M6–M8) remain conditional on demonstrated host need.
 
 ## Rust quick start
 
-Run the core test suite and examples (requires Rust 1.88+ stable, zero Python or `pb-tokei` dependencies):
+Run the core test suite, examples, and benchmarks (requires Rust 1.88+ stable, zero Python or `pb-tokei` dependencies):
 
 ```sh
 cargo test --locked --all-features
 cargo run --locked --example basic_incremental
 cargo run --locked --example video_pipeline
+cargo run --locked --example interactive_trial
 cargo bench --locked --bench engine_benchmarks
+cargo bench --locked --bench coordinator_benchmarks
 ```
 
 ## Documentation
 
 | To understand… | Read |
 |---|---|
-| M2 Python API, offline CLI, installation and remaining checks | [M2 Python integration](docs/milestones/M2-python.md) |
+| M3 interactive coordinator, previews, Rust/Python async API, and two-stage trial | [M3 interactive guide](docs/milestones/M3-interactive.md) |
+| M3 verification, Kani proofs, coverage, mutations, benchmarks, and trial comparison | [M3 findings](docs/milestones/M3-findings.md) |
+| M2 synchronous Python API, offline CLI, and installation | [M2 Python integration](docs/milestones/M2-python.md) |
 | M1 core engine architecture, identity semantics, and API guide | [M1 core design](docs/milestones/M1-core.md) |
 | M1 verification, Kani proofs, coverage, mutations, and benchmarks | [M1 findings](docs/milestones/M1-findings.md) |
 | The problem, intended users, and evidence for building a library | [Product vision](docs/vision.md) |

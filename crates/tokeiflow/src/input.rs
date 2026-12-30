@@ -58,14 +58,28 @@ pub struct FailureInfo {
     pub code: String,
     /// Diagnostic message (must avoid leaking secrets or sensitive raw media).
     pub message: String,
+    /// Whether this failure is explicitly declared as a safe temporary error eligible
+    /// for bounded automatic retry (default `false`; RFC 0001 §5, Q42).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub retryable: bool,
 }
 
 impl FailureInfo {
-    /// Construct a new [`FailureInfo`].
+    /// Construct a new non-retryable [`FailureInfo`].
     pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code: code.into(),
             message: message.into(),
+            retryable: false,
+        }
+    }
+
+    /// Construct an explicitly retryable temporary [`FailureInfo`].
+    pub fn retryable(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            retryable: true,
         }
     }
 }

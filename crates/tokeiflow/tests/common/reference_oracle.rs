@@ -128,9 +128,10 @@ fn eval_node_clean(
                         CleanNodeState::Available(env)
                     }
                     Ok(_) => CleanNodeState::Blocked,
-                    Err(ComputationError::ExecutionFailed { code, .. }) => {
-                        CleanNodeState::Failed { code }
-                    }
+                    Err(
+                        ComputationError::ExecutionFailed { code, .. }
+                        | ComputationError::TemporaryFailure { code, .. },
+                    ) => CleanNodeState::Failed { code },
                     Err(_) => CleanNodeState::Failed {
                         code: "computation_error".to_owned(),
                     },

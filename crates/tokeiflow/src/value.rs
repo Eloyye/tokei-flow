@@ -38,6 +38,7 @@ pub(crate) mod domains {
     pub(crate) const EQUIVALENCE_EXACT: &str = "tokeiflow.v1.equivalence.exact";
     pub(crate) const EQUIVALENCE_CANONICAL: &str = "tokeiflow.v1.equivalence.canonical";
     pub(crate) const COMPUTATION_KEY: &str = "tokeiflow.v1.computation.key";
+    pub(crate) const PROVISIONAL_KEY: &str = "tokeiflow.v1.provisional.key";
     pub(crate) const PLAN_ID: &str = "tokeiflow.v2.plan.id";
 }
 

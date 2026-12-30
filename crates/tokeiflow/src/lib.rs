@@ -68,26 +68,43 @@
 //! ```
 
 pub mod catalog;
+pub mod clock;
 pub mod computation;
+pub mod coordinator;
 pub mod decision;
 pub mod engine;
 pub mod error;
+pub mod executor;
 pub mod explain;
 pub mod graph;
 pub mod id;
 pub mod input;
+pub mod policy;
+pub mod preview;
 pub mod value;
 
 pub use catalog::{
     Catalog, CatalogConflict, CatalogEntry, CatalogEntrySummary, CatalogInsertOutcome,
     CatalogInspection, CatalogSlot, DependencyEvidence, EvidenceOrigin,
 };
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use computation::{
-    CachePolicy, ComputationBuilder, ComputationDefinition, ComputationFn, Invocation, Parameters,
-    PortKind, PortSpec, ResolvedPortValue, Scope,
+    CachePolicy, ComputationBuilder, ComputationDefinition, ComputationFn,
+    InteractiveComputationFn, Invocation, Parameters, PortKind, PortSpec, ResolvedPortValue, Scope,
+};
+pub use coordinator::{
+    ActualInputRef, CleanVerification, Coordinator, CoordinatorEvent, DesiredInput, EventKind,
+    Freshness, NextEventFuture, ProvisionalInfo, ProvisionalReason, RequestHandle, RequestOptions,
+    StrictReadStatus, Subscription, TargetSnapshot, TargetSnapshotMetadata, WorkStatus,
 };
 pub use engine::{Engine, TargetProvenance, exact_dependency_evidence};
-pub use error::{ComputationError, EvalError, FloatIssue, GraphError, IdentityError};
+pub use error::{
+    ComputationError, CoordinatorError, EvalError, FloatIssue, GraphError, IdentityError,
+};
+pub use executor::{
+    CancellationToken, CompletionSink, ExecutionAdapter, ExecutionContext, ExecutionJob,
+    ExecutionOutcome, ManualExecutor, PendingJobInfo, ProgressReporter, ThreadPoolExecutor,
+};
 pub use explain::{
     BlockReason, EvalOptions, EvaluationExplanation, EvaluationReport, ForceMode, InputChange,
     MissReason, NodeEvaluation, NodeEvaluationStatus, NodePlan, NodePlanStatus, Plan, PlanOutcome,
@@ -100,10 +117,15 @@ pub use graph::{
 };
 pub use id::{
     ArtifactId, AttemptId, ComputationKey, ComputationKind, ContentDigest, Digest,
-    EquivalenceDigest, Generation, NodeId, PlanId, PortName, Revision, Selection, SemanticVersion,
-    TargetId, WorkspaceId,
+    EquivalenceDigest, Generation, NodeId, PlanId, PortName, RequestId, Revision, Selection,
+    SemanticVersion, SessionEpoch, SubscriptionId, TargetId, WorkspaceId,
 };
 pub use input::{FailureInfo, InputSnapshot, InputState, InputStateKind, UnavailabilityReason};
+pub use policy::{
+    CoordinatorConfig, ExecutionPolicy, NodePolicy, PreviewPolicy, PreviewRule, ReadMode,
+    RetryPolicy, SupersessionPolicy,
+};
+pub use preview::{PreviewCacheInspection, PreviewEntrySummary};
 pub use value::{
     ByteBlob, CanonicalEncoder, Canonicalizer, DynamicValue, EquivalenceContract,
     EquivalenceContractDescriptor, FlowValue, KEY_ENCODING_VERSION, TypedCanonicalizer,

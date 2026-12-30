@@ -1,17 +1,23 @@
-//! Synchronous Python adapter. All decisions, identities and cache state belong to the core.
+//! Synchronous and interactive Python adapter. All decisions, identities and cache state belong to the core.
+mod coordinator;
 mod value;
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use coordinator::{
+    NativeCoordinator, NativeNodePolicy, NativeRequestHandle, NativeSubscription,
+    NativeTargetSnapshot,
+};
 use pyo3::exceptions::{PyException, PyRuntimeError, PyValueError};
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyTuple};
 use pyo3::{create_exception, prelude::*};
 use serde::Serialize;
 use tokeiflow::{
-    CachePolicy, ComputationDefinition, ComputationError, Engine, EvalError, EvalOptions,
-    EvaluationReport, GraphBuilder, GraphNode, Invocation, NodeBuilder, Parameters, PortKind,
-    Scope, SemanticVersion, ValueEnvelope,
+    CachePolicy, ComputationDefinition, ComputationError, DependencyGraph, Engine, EvalError,
+    EvalOptions, EvaluationReport, ExecutionContext, GraphBuilder, GraphNode, Invocation,
+    NodeBuilder, Parameters, PortKind, Scope, SemanticVersion, ValueEnvelope,
 };
 use value::{ExternalRef, State, envelope, schema, to_python};
 
@@ -57,21 +63,96 @@ create_exception!(
     EvaluationError,
     "Deterministic key produced incompatible evidence."
 );
+create_exception!(
+    tokeiflow,
+    CoordinatorError,
+    TokeiFlowError,
+    "Interactive coordinator operation failed."
+);
+create_exception!(
+    tokeiflow,
+    QueueSaturatedError,
+    CoordinatorError,
+    "Bounded coordinator admission queue reached capacity."
+);
+create_exception!(
+    tokeiflow,
+    RequestCancelledError,
+    CoordinatorError,
+    "Request was cancelled or superseded before publishing."
+);
+create_exception!(
+    tokeiflow,
+    RequestTimeoutError,
+    CoordinatorError,
+    "Synchronous request wait exceeded caller timeout."
+);
+create_exception!(
+    tokeiflow,
+    TemporaryFailure,
+    PyException,
+    "Explicit retryable temporary failure raised from a Python computation callback."
+);
+
+thread_local! {
+    static ACTIVE_CTX: RefCell<Option<ExecutionContext>> = const { RefCell::new(None) };
+}
+
+struct CtxGuard {
+    previous: Option<ExecutionContext>,
+}
+
+impl CtxGuard {
+    fn push(ctx: ExecutionContext) -> Self {
+        let previous = ACTIVE_CTX.with(|cell| cell.borrow_mut().replace(ctx));
+        Self { previous }
+    }
+}
+
+impl Drop for CtxGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        ACTIVE_CTX.with(|cell| {
+            *cell.borrow_mut() = previous;
+        });
+    }
+}
+
+/// Returns `True` if cooperative cancellation has been requested for the active callback attempt.
+#[pyfunction]
+fn is_cancelled() -> bool {
+    ACTIVE_CTX.with(|cell| {
+        cell.borrow()
+            .as_ref()
+            .is_some_and(ExecutionContext::is_cancelled)
+    })
+}
+
+/// Report bounded progress (`fraction` clamped to `0.0..=1.0`) from an active computation callback.
+#[pyfunction]
+#[pyo3(signature = (fraction, message = None))]
+fn report_progress(py: Python<'_>, fraction: f32, message: Option<String>) {
+    let ctx = ACTIVE_CTX.with(|cell| cell.borrow().clone());
+    if let Some(ctx) = ctx {
+        // Release the GIL before updating coordinator state to prevent lock-order inversion.
+        py.detach(move || ctx.report_progress(fraction, message));
+    }
+}
 
 // Use the core's serde format only for metadata. Values never pass through JSON.
-fn metadata(py: Python<'_>, data: &impl Serialize) -> PyResult<Py<PyAny>> {
+pub(crate) fn metadata(py: Python<'_>, data: &impl Serialize) -> PyResult<Py<PyAny>> {
     let json = serde_json::to_string(data).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
     Ok(py.import("json")?.call_method1("loads", (json,))?.unbind())
 }
 
-fn details(err: PyErr, data: impl Serialize) -> PyErr {
+pub(crate) fn details(err: PyErr, data: impl Serialize) -> PyErr {
     Python::attach(|py| {
         let result = metadata(py, &data).and_then(|info| err.value(py).setattr("details", info));
         result.err().unwrap_or(err)
     })
 }
 
-fn identity_error(error: tokeiflow::IdentityError) -> PyErr {
+pub(crate) fn identity_error(error: tokeiflow::IdentityError) -> PyErr {
     details(IdentityError::new_err(error.to_string()), error)
 }
 
@@ -79,7 +160,7 @@ fn graph_error(error: tokeiflow::GraphError) -> PyErr {
     details(GraphError::new_err(error.to_string()), error)
 }
 
-fn eval_error(error: EvalError) -> PyErr {
+pub(crate) fn eval_error(error: EvalError) -> PyErr {
     let message = error.to_string();
     let err = match error {
         EvalError::Blocked { .. } => BlockedError::new_err(message),
@@ -89,17 +170,27 @@ fn eval_error(error: EvalError) -> PyErr {
     details(err, error)
 }
 
-// The Python Engine owns its callables so cycles remain visible to Python's GC.
-// Install a temporary registry for one synchronous evaluation. Never hold the
-// mutex across a callback, conversion, exception formatting or Python finalizer.
+// The Python Engine / Coordinator owns its callables so cycles remain visible to Python's GC.
+// - Synchronous M2 Engine installs a temporary strong dict for one evaluation.
+// - Interactive M3 Coordinator stores a Python weakref to its functions holder so cyclic
+//   references involving bound methods remain GC-collectable while background workers run.
+// Never hold the mutex across a callback, conversion, exception formatting or Python finalizer.
 #[derive(Default)]
 struct Dispatch {
     functions: Option<Py<PyDict>>,
     failure: Option<(String, PyErr)>,
+    coordinator_weak: Option<Py<PyAny>>,
 }
 
 #[derive(Clone, Default)]
 struct Bridge(Arc<Mutex<Dispatch>>);
+
+enum DispatchTarget {
+    Sync(Py<PyDict>),
+    Coordinator(Py<PyAny>),
+    Aborted,
+    Missing,
+}
 
 impl Bridge {
     fn state(&self) -> std::sync::MutexGuard<'_, Dispatch> {
@@ -108,35 +199,127 @@ impl Bridge {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    fn acquire_target(&self, py: Python<'_>) -> DispatchTarget {
+        let state = self.state();
+        if let Some(functions) = &state.functions {
+            if state.failure.is_some() {
+                return DispatchTarget::Aborted;
+            }
+            return DispatchTarget::Sync(functions.clone_ref(py));
+        }
+        if let Some(weak) = &state.coordinator_weak {
+            return DispatchTarget::Coordinator(weak.clone_ref(py));
+        }
+        DispatchTarget::Missing
+    }
+
     fn invoke(
         &self,
         kind: &str,
         ports: &[String],
         inv: &Invocation<'_>,
+        ctx: &ExecutionContext,
     ) -> Result<ValueEnvelope, ComputationError> {
-        Python::attach(|py| {
-            let functions = {
-                let state = self.state();
-                if state.failure.is_some() {
-                    return Err(ComputationError::execution_failed(
-                        "aborted",
-                        "earlier callback failed",
-                    ));
+        if ctx.is_cancelled() {
+            return Err(ComputationError::Cancelled);
+        }
+        let _guard = CtxGuard::push(ctx.clone());
+        Python::attach(|py| match self.acquire_target(py) {
+            DispatchTarget::Aborted => Err(ComputationError::execution_failed(
+                "aborted",
+                "earlier callback failed",
+            )),
+            DispatchTarget::Missing => Err(ComputationError::execution_failed(
+                "missing_registry",
+                "no active request",
+            )),
+            DispatchTarget::Sync(functions) => call(py, functions.bind(py), kind, ports, inv)
+                .map_err(|err| {
+                    self.state().failure = Some((inv.target().node.to_string(), err));
+                    ComputationError::execution_failed("python_callback", "Python callback failed")
+                }),
+            DispatchTarget::Coordinator(weak) => {
+                let Ok(holder) = weak.call0(py) else {
+                    return Err(ComputationError::Cancelled);
+                };
+                if holder.is_none(py) {
+                    return Err(ComputationError::Cancelled);
                 }
-                state.functions.as_ref().map(|f| f.clone_ref(py))
-            };
-            let Some(functions) = functions else {
-                return Err(ComputationError::execution_failed(
-                    "missing_registry",
-                    "no active request",
-                ));
-            };
-            call(py, functions.bind(py), kind, ports, inv).map_err(|err| {
-                self.state().failure = Some((inv.target().node.to_string(), err));
-                ComputationError::execution_failed("python_callback", "Python callback failed")
-            })
+                let Ok(funcs_any) = holder.getattr(py, "functions") else {
+                    return Err(ComputationError::execution_failed(
+                        "missing_registry",
+                        "coordinator function registry unavailable",
+                    ));
+                };
+                let Ok(functions) = funcs_any.cast_bound::<PyDict>(py) else {
+                    return Err(ComputationError::execution_failed(
+                        "missing_registry",
+                        "invalid coordinator function registry",
+                    ));
+                };
+                call(py, functions, kind, ports, inv)
+                    .map_err(|err| map_coordinator_callback_err(py, &err))
+            }
         })
     }
+}
+
+fn extract_temporary_failure(py: Python<'_>, err: &PyErr) -> (String, String) {
+    let val = err.value(py);
+    let explicit_code = val
+        .getattr("code")
+        .ok()
+        .and_then(|c| c.extract::<String>().ok())
+        .filter(|s| !s.is_empty());
+    let args = val
+        .getattr("args")
+        .ok()
+        .and_then(|a| a.cast_into::<PyTuple>().ok());
+    if let Some(tuple) = args {
+        if tuple.len() >= 2 {
+            let code = explicit_code.unwrap_or_else(|| {
+                tuple
+                    .get_item(0)
+                    .ok()
+                    .and_then(|i| i.extract::<String>().ok())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "temporary_failure".to_owned())
+            });
+            let msg = tuple
+                .get_item(1)
+                .ok()
+                .and_then(|i| i.extract::<String>().ok())
+                .unwrap_or_else(|| "temporary failure".to_owned());
+            return (code, msg);
+        }
+        if tuple.len() == 1 {
+            let msg = tuple
+                .get_item(0)
+                .ok()
+                .and_then(|i| i.extract::<String>().ok())
+                .unwrap_or_else(|| "temporary failure".to_owned());
+            return (
+                explicit_code.unwrap_or_else(|| "temporary_failure".to_owned()),
+                msg,
+            );
+        }
+    }
+    (
+        explicit_code.unwrap_or_else(|| "temporary_failure".to_owned()),
+        "temporary failure".to_owned(),
+    )
+}
+
+fn map_coordinator_callback_err(py: Python<'_>, err: &PyErr) -> ComputationError {
+    if err.is_instance_of::<RequestCancelledError>(py) {
+        return ComputationError::Cancelled;
+    }
+    if err.is_instance_of::<TemporaryFailure>(py) {
+        let (code, msg) = extract_temporary_failure(py, err);
+        return ComputationError::temporary_failure(code, msg);
+    }
+    // Redact arbitrary Python exception text so private payloads cannot leak into events/metadata.
+    ComputationError::execution_failed("python_callback", "Python callback failed")
 }
 
 fn call(
@@ -164,6 +347,25 @@ fn call(
         .get_item(kind)?
         .ok_or_else(|| PyRuntimeError::new_err("missing callback"))?;
     envelope(&function.call((), Some(&kwargs))?)
+}
+
+fn validate_python_graph(builder: Option<GraphBuilder>) -> PyResult<DependencyGraph> {
+    let graph = builder.ok_or_else(consumed)?.build().map_err(graph_error)?;
+    // Python supplies parameters and ports in the same keyword namespace.
+    for node in graph.nodes() {
+        if let GraphNode::Computation(comp) = node {
+            for port in comp.bindings.keys() {
+                if comp.parameters.get_envelope(port.as_str()).is_some() {
+                    return Err(graph_error(tokeiflow::GraphError::InvalidParameter {
+                        node: comp.id.clone(),
+                        key: port.to_string(),
+                        reason: "parameter shadows an input port".to_owned(),
+                    }));
+                }
+            }
+        }
+    }
+    Ok(graph)
 }
 
 #[pyclass]
@@ -224,7 +426,7 @@ impl Builder {
         }
         let bridge = self.bridge.clone();
         let def = definition
-            .build_raw(move |inv| bridge.invoke(&kind, &ports, inv))
+            .build_raw_interactive(move |inv, ctx| bridge.invoke(&kind, &ports, inv, ctx))
             .map_err(graph_error)?;
         self.builder()?.register_computation(def);
         Ok(())
@@ -260,34 +462,54 @@ impl Builder {
     }
 
     fn build(&mut self) -> PyResult<NativeEngine> {
-        let graph = self
-            .inner
-            .take()
-            .ok_or_else(consumed)?
-            .build()
-            .map_err(graph_error)?;
-        // Python supplies parameters and ports in the same keyword namespace.
-        for node in graph.nodes() {
-            if let GraphNode::Computation(comp) = node {
-                for port in comp.bindings.keys() {
-                    if comp.parameters.get_envelope(port.as_str()).is_some() {
-                        return Err(graph_error(tokeiflow::GraphError::InvalidParameter {
-                            node: comp.id.clone(),
-                            key: port.to_string(),
-                            reason: "parameter shadows an input port".to_owned(),
-                        }));
-                    }
-                }
-            }
-        }
+        let graph = validate_python_graph(self.inner.take())?;
         Ok(NativeEngine {
             inner: Engine::new(graph),
             bridge: self.bridge.clone(),
         })
     }
+
+    #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature = (
+        functions_weak,
+        policies,
+        default_policy = None,
+        max_concurrency = 4,
+        max_queued_jobs = 1024,
+        max_event_buffer = 256,
+        preview_capacity = 256,
+        session_epoch = 1,
+        manual_clock = false
+    ))]
+    fn build_coordinator(
+        &mut self,
+        functions_weak: Py<PyAny>,
+        policies: BTreeMap<String, NativeNodePolicy>,
+        default_policy: Option<NativeNodePolicy>,
+        max_concurrency: usize,
+        max_queued_jobs: usize,
+        max_event_buffer: usize,
+        preview_capacity: usize,
+        session_epoch: u64,
+        manual_clock: bool,
+    ) -> PyResult<NativeCoordinator> {
+        let graph = validate_python_graph(self.inner.take())?;
+        self.bridge.state().coordinator_weak = Some(functions_weak);
+        NativeCoordinator::create(
+            graph,
+            policies,
+            default_policy,
+            max_concurrency,
+            max_queued_jobs,
+            max_event_buffer,
+            preview_capacity,
+            session_epoch,
+            manual_clock,
+        )
+    }
 }
 
-fn options(force: &str) -> PyResult<EvalOptions> {
+pub(crate) fn options(force: &str) -> PyResult<EvalOptions> {
     match force {
         "none" => Ok(EvalOptions::incremental()),
         "target" => Ok(EvalOptions::force_target()),
@@ -415,10 +637,17 @@ fn cli(py: Python<'_>, args: Vec<String>) -> PyResult<String> {
 #[pymodule(name = "_native")]
 fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cli, m)?)?;
+    m.add_function(wrap_pyfunction!(is_cancelled, m)?)?;
+    m.add_function(wrap_pyfunction!(report_progress, m)?)?;
     m.add_class::<Builder>()?;
     m.add_class::<State>()?;
     m.add_class::<ResultHandle>()?;
     m.add_class::<ExternalRef>()?;
+    m.add_class::<NativeNodePolicy>()?;
+    m.add_class::<NativeTargetSnapshot>()?;
+    m.add_class::<NativeRequestHandle>()?;
+    m.add_class::<NativeSubscription>()?;
+    m.add_class::<NativeCoordinator>()?;
     let py = m.py();
     m.add("TokeiFlowError", py.get_type::<TokeiFlowError>())?;
     m.add("GraphError", py.get_type::<GraphError>())?;
@@ -426,5 +655,13 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("EvaluationError", py.get_type::<EvaluationError>())?;
     m.add("BlockedError", py.get_type::<BlockedError>())?;
     m.add("CallbackError", py.get_type::<CallbackError>())?;
-    m.add("ConflictError", py.get_type::<ConflictError>())
+    m.add("ConflictError", py.get_type::<ConflictError>())?;
+    m.add("CoordinatorError", py.get_type::<CoordinatorError>())?;
+    m.add("QueueSaturatedError", py.get_type::<QueueSaturatedError>())?;
+    m.add(
+        "RequestCancelledError",
+        py.get_type::<RequestCancelledError>(),
+    )?;
+    m.add("RequestTimeoutError", py.get_type::<RequestTimeoutError>())?;
+    m.add("TemporaryFailure", py.get_type::<TemporaryFailure>())
 }

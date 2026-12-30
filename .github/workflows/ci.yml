@@ -79,6 +79,7 @@ jobs:
         run: |
           cargo run --locked --example basic_incremental
           cargo run --locked --example video_pipeline
+          cargo run --locked --example interactive_trial
 
       - name: Verify benchmarks compile cleanly
         run: cargo bench --locked --workspace --no-run

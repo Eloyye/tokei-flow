@@ -808,6 +808,33 @@ impl DependencyGraph {
         )
     }
 
+    /// Extract ONLY the nodes reachable downstream of `source` (including `source` itself),
+    /// sorted in deterministic topological order.
+    pub fn downstream_closure(&self, source: &NodeId) -> Option<Vec<NodeId>> {
+        let &start = self.indices.get(source)?;
+        let mut visited: BTreeSet<NodeIndex> = BTreeSet::new();
+        let mut queue: VecDeque<NodeIndex> = VecDeque::new();
+        visited.insert(start);
+        queue.push_back(start);
+
+        while let Some(curr) = queue.pop_front() {
+            for child in self.dag.neighbors_directed(curr, Direction::Outgoing) {
+                if visited.insert(child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+
+        let mut ordered: Vec<NodeIndex> = visited.into_iter().collect();
+        ordered.sort_by_key(|&idx| self.topo_rank[idx.index()]);
+        Some(
+            ordered
+                .into_iter()
+                .map(|idx| self.dag[idx].clone())
+                .collect(),
+        )
+    }
+
     /// Produce a structured, serializable inspection snapshot of the entire graph.
     pub fn inspect(&self) -> GraphInspection {
         let mut definitions = Vec::with_capacity(self.definitions.len());

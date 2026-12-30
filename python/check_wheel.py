@@ -33,6 +33,7 @@ def main():
         run("-m", "unittest", "discover", "-v", "-s", ROOT / "python" / "tests")
         example = ROOT / "python" / "examples" / "basic_incremental.py"
         run(example)
+        run(ROOT / "python" / "examples" / "two_stage_trial.py")
         document = run(example, "--export", capture=True)
         outputs = []
         for command in (
