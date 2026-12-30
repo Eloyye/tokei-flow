@@ -439,6 +439,7 @@ impl Coordinator {
                 mode: options.mode,
                 generation,
                 force: options.force,
+                forced: BTreeSet::new(),
                 trigger_manual: options.trigger_manual,
                 priority: options.priority,
                 transient_scope: None,

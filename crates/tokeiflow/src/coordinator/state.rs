@@ -360,6 +360,8 @@ pub(super) struct ActiveRequest {
     pub(super) mode: ReadMode,
     pub(super) generation: Generation,
     pub(super) force: ForceMode,
+    /// Work this request already forced. Each key is forced once, not on every upstream event.
+    pub(super) forced: BTreeSet<(NodeId, ComputationKey)>,
     pub(super) trigger_manual: bool,
     pub(super) priority: Option<Priority>,
     pub(super) transient_scope: Option<TransientScopeId>,
@@ -2244,6 +2246,30 @@ impl CoordinatorState {
         }
     }
 
+    /// Claim the forced execution of `key` for the requests waiting on `target`.
+    ///
+    /// A request is stepped again whenever an upstream node finishes. Without this record every
+    /// step would force the finished node again, and the request would never complete.
+    pub(super) fn consume_force(
+        &mut self,
+        target: &NodeId,
+        scope: Option<TransientScopeId>,
+        node: &NodeId,
+        key: ComputationKey,
+    ) -> bool {
+        let work = (node.clone(), key);
+        let mut outstanding = false;
+        for request in self.requests.values_mut() {
+            if &request.target == target
+                && request.transient_scope == scope
+                && request.force != ForceMode::None
+            {
+                outstanding |= request.forced.insert(work.clone());
+            }
+        }
+        outstanding
+    }
+
     fn has_running_or_debouncing_upstream(
         &self,
         node_id: &NodeId,
@@ -2261,7 +2287,7 @@ impl CoordinatorState {
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn step_computation_node_strict(
         &mut self,
         comp: &ComputationNode,
@@ -2295,6 +2321,7 @@ impl CoordinatorState {
         }
 
         let key = compute_computation_key(comp, def, &summary.dependencies);
+        let force_this = force_this && self.consume_force(requesting_target, None, &comp.id, key);
         let lookup = self.engine.lookup(key, def);
         let slot = lookup.slot;
         let reuse_in = build_reuse_check_input(
@@ -3362,6 +3389,49 @@ impl CoordinatorState {
         }
     }
 
+    /// Serve preview consumers of a target whose strict work ended without a result.
+    ///
+    /// Requests receive a preview or, when none is possible, the reason nothing is available.
+    /// Leaving them pending would strand their callers, because no further event is coming.
+    pub(super) fn settle_preview_demand(
+        &mut self,
+        target_node: &NodeId,
+        now: Duration,
+        inner: &Arc<CoordinatorInner>,
+        actions: &mut Vec<OutboundAction>,
+    ) {
+        let consumers: Vec<ConsumerRef> = self
+            .subscriptions
+            .values()
+            .filter(|s| &s.target == target_node && s.mode == ReadMode::Preview)
+            .map(|s| ConsumerRef::Subscription(s.id))
+            .chain(
+                self.requests
+                    .values()
+                    .filter(|r| {
+                        &r.target == target_node
+                            && r.transient_scope.is_none()
+                            && r.mode == ReadMode::Preview
+                    })
+                    .map(|r| ConsumerRef::Request(r.id)),
+            )
+            .collect();
+        if consumers.is_empty() {
+            return;
+        }
+        let snapshot =
+            match self.ensure_target_preview(target_node, &consumers, now, inner, actions) {
+                Ok(PreviewEnsureOutcome::Ready(snap)) => Some(*snap),
+                Ok(PreviewEnsureOutcome::InFlight(_)) => None,
+                Ok(PreviewEnsureOutcome::NotApplicable) | Err(_) => self
+                    .inspect_target_snapshot(target_node, ReadMode::Preview, now)
+                    .ok(),
+            };
+        if let Some(snapshot) = snapshot {
+            self.resolve_preview_requests_with_snapshot(target_node, &snapshot, actions);
+        }
+    }
+
     fn finalize_terminal_failure(
         &mut self,
         att: &ActiveAttempt,
@@ -3371,28 +3441,7 @@ impl CoordinatorState {
     ) {
         for target_node in &att.dependent_targets {
             self.resolve_strict_requests_for_target(target_node, now, actions);
-            let preview_consumers: Vec<ConsumerRef> = self
-                .subscriptions
-                .values()
-                .filter(|s| &s.target == target_node && s.mode == ReadMode::Preview)
-                .map(|s| ConsumerRef::Subscription(s.id))
-                .chain(
-                    self.requests
-                        .values()
-                        .filter(|r| {
-                            &r.target == target_node
-                                && r.transient_scope.is_none()
-                                && r.mode == ReadMode::Preview
-                        })
-                        .map(|r| ConsumerRef::Request(r.id)),
-                )
-                .collect();
-            if !preview_consumers.is_empty()
-                && let Ok(PreviewEnsureOutcome::Ready(snap)) =
-                    self.ensure_target_preview(target_node, &preview_consumers, now, inner, actions)
-            {
-                self.resolve_preview_requests_with_snapshot(target_node, &snap, actions);
-            }
+            self.settle_preview_demand(target_node, now, inner, actions);
         }
         self.resolve_strict_requests_for_target(&att.node_id, now, actions);
         self.maybe_resume_latest_only(&att.node_id, now, inner, actions);
@@ -3906,6 +3955,7 @@ impl CoordinatorState {
                         ));
                     }
                 }
+                self.settle_preview_demand(target_node, now, inner, actions);
             }
             Ok(
                 TargetStepOutcome::InFlight(_)

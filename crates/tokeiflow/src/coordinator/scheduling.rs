@@ -1440,6 +1440,7 @@ impl CoordinatorState {
                 mode: options.mode,
                 generation,
                 force: options.force,
+                forced: BTreeSet::new(),
                 trigger_manual: options.trigger_manual,
                 priority: options.priority,
                 transient_scope: Some(scope_id),
@@ -2120,6 +2121,13 @@ impl CoordinatorState {
             ));
         };
         let is_ov = plan.overridden;
+        let force_this = force_this
+            && self.consume_force(
+                requesting_target,
+                Some(scope_id),
+                &comp.id,
+                plan.provisional_key,
+            );
 
         // 1. Read-only check against authoritative validated catalog (zero writes!).
         if !force_this {
