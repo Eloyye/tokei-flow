@@ -330,7 +330,7 @@ impl ExternalCoordinator {
             backend: backend_id.clone(),
             message,
         };
-        let capabilities = backend.capabilities().map_err(&failed)?;
+        let capabilities = backend.capabilities().map_err(failed)?;
         validate_identifier("backend_revision", &capabilities.revision)?;
         // Read the sequence first: a submission committed later then invalidates the proposal.
         let sequence = self.lock().next_sequence;
@@ -356,7 +356,7 @@ impl ExternalCoordinator {
             }
             let estimate = backend
                 .estimate(&work)
-                .map_err(&failed)?
+                .map_err(failed)?
                 .checked()
                 .map_err(|err| failed(err.to_string()))?;
             items.push(ProposalItem {
