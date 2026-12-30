@@ -3,7 +3,7 @@
 
 mod codec;
 #[cfg(unix)]
-mod file;
+pub(crate) mod file;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
@@ -22,11 +22,11 @@ const MAX_INDEX: u64 = 32 << 20;
 const MAX_OBJECT: u64 = 64 << 20;
 const MAGIC: &[u8] = b"tokeiflow-index-v1\n";
 
-fn invalid(reason: &'static str) -> io::Error {
+pub(crate) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
-fn digest(data: &[u8]) -> Digest {
+pub(crate) fn digest(data: &[u8]) -> Digest {
     Digest::from_bytes(*blake3::hash(data).as_bytes())
 }
 
@@ -282,7 +282,7 @@ impl Storage {
     /// Open an exclusive cache in `.tokeiflow` below a private, trusted directory.
     #[cfg(unix)]
     pub fn open(root: impl AsRef<std::path::Path>, budget: u64) -> io::Result<Self> {
-        Self::with_adapter(file::Files::open(root.as_ref())?, budget)
+        Self::with_adapter(file::Files::open(root.as_ref(), ".tokeiflow")?, budget)
     }
 
     /// Recover the last committed index and reconcile unreferenced objects.
@@ -447,8 +447,8 @@ impl Storage {
         let key = entry.computation_key;
         state.check_conflict(entry)?;
         // Host imports can lack current lineage. Check them for conflicts,
-        // but only verified local executions may populate this tier.
-        if entry.origin == EvidenceOrigin::Computed
+        // but only local executions and verified backend results may populate this tier.
+        if entry.origin != EvidenceOrigin::RestoredExternal
             && let Err(issue) = state.install(entry)
         {
             state.issue(Some(key), issue);

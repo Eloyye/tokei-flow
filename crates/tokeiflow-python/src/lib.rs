@@ -1,5 +1,6 @@
 //! Synchronous and interactive Python adapter. All decisions, identities and cache state belong to the core.
 mod coordinator;
+mod external;
 mod storage;
 mod temporal;
 mod value;
@@ -18,9 +19,9 @@ use pyo3::types::{PyDict, PyTuple};
 use pyo3::{create_exception, prelude::*};
 use serde::Serialize;
 use tokeiflow::{
-    CachePolicy, ComputationDefinition, ComputationError, DependencyGraph, Engine, EvalError,
-    EvalOptions, EvaluationReport, ExecutionContext, GraphBuilder, GraphNode, Invocation,
-    NodeBuilder, Parameters, PortKind, Scope, SemanticVersion, ValueEnvelope,
+    CachePolicy, ComputationBuilder, ComputationDefinition, ComputationError, DependencyGraph,
+    Engine, EvalError, EvalOptions, EvaluationReport, ExecutionContext, GraphBuilder, GraphNode,
+    Invocation, NodeBuilder, Parameters, PortKind, Scope, SemanticVersion, ValueEnvelope,
 };
 use value::{ExternalRef, State, envelope, schema, to_python};
 
@@ -95,6 +96,18 @@ create_exception!(
     TransientScopeClosedError,
     CoordinatorError,
     "Transient preview scope has already been committed or discarded."
+);
+create_exception!(
+    tokeiflow,
+    ExternalError,
+    TokeiFlowError,
+    "External coordination failed. Nothing was submitted by the failing call."
+);
+create_exception!(
+    tokeiflow,
+    DispatchDeniedError,
+    ExternalError,
+    "Dispatch was refused. See details for the failed condition."
 );
 create_exception!(
     tokeiflow,
@@ -389,6 +402,37 @@ impl Builder {
     }
 }
 
+/// Declare everything about a computation except how it runs, and list its ports.
+fn definition(
+    kind: &str,
+    version: (u32, u32, u32),
+    inputs: BTreeMap<String, String>,
+    optional: BTreeMap<String, String>,
+    output: &str,
+    cache: &str,
+) -> PyResult<(ComputationBuilder, Vec<String>)> {
+    let mut definition = ComputationDefinition::builder_with_schema(
+        kind,
+        SemanticVersion::new(version.0, version.1, version.2),
+        schema(output)?,
+    )
+    .cache_policy(match cache {
+        "disabled" => CachePolicy::Disabled,
+        "memory" => CachePolicy::InMemory,
+        "persistent" => CachePolicy::Persistent,
+        "combined" => CachePolicy::Combined,
+        _ => return Err(PyValueError::new_err("unknown cache policy")),
+    });
+    let mut ports = Vec::new();
+    for (specs, requirement) in [(inputs, PortKind::Required), (optional, PortKind::Optional)] {
+        for (port, ty) in specs {
+            definition = definition.input_schema(port.clone(), schema(&ty)?, requirement);
+            ports.push(port);
+        }
+    }
+    Ok((definition, ports))
+}
+
 fn consumed() -> PyErr {
     PyRuntimeError::new_err("builder already consumed")
 }
@@ -418,29 +462,28 @@ impl Builder {
         output: &str,
         cache: &str,
     ) -> PyResult<()> {
-        let mut definition = ComputationDefinition::builder_with_schema(
-            kind.clone(),
-            SemanticVersion::new(version.0, version.1, version.2),
-            schema(output)?,
-        );
-        definition = definition.cache_policy(match cache {
-            "disabled" => CachePolicy::Disabled,
-            "memory" => CachePolicy::InMemory,
-            "persistent" => CachePolicy::Persistent,
-            "combined" => CachePolicy::Combined,
-            _ => return Err(PyValueError::new_err("unknown cache policy")),
-        });
-        let mut ports = Vec::new();
-        for (specs, requirement) in [(inputs, PortKind::Required), (optional, PortKind::Optional)] {
-            for (port, ty) in specs {
-                definition = definition.input_schema(port.clone(), schema(&ty)?, requirement);
-                ports.push(port);
-            }
-        }
+        let (definition, ports) = definition(&kind, version, inputs, optional, output, cache)?;
         let bridge = self.bridge.clone();
         let def = definition
             .build_raw_interactive(move |inv, ctx| bridge.invoke(&kind, &ports, inv, ctx))
             .map_err(graph_error)?;
+        self.builder()?.register_computation(def);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn register_external(
+        &mut self,
+        kind: &str,
+        version: (u32, u32, u32),
+        profile: &str,
+        inputs: BTreeMap<String, String>,
+        optional: BTreeMap<String, String>,
+        output: &str,
+        cache: &str,
+    ) -> PyResult<()> {
+        let (definition, _) = definition(kind, version, inputs, optional, output, cache)?;
+        let def = definition.build_external(profile).map_err(graph_error)?;
         self.builder()?.register_computation(def);
         Ok(())
     }
@@ -690,6 +733,9 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<NativePrefetchReceipt>()?;
     m.add_class::<NativeTransientScope>()?;
     m.add_class::<NativeCoordinator>()?;
+    m.add_class::<external::NativeExternalCoordinator>()?;
+    m.add_class::<external::Proposal>()?;
+    m.add_class::<external::NativeApproval>()?;
     let py = m.py();
     m.add("TokeiFlowError", py.get_type::<TokeiFlowError>())?;
     m.add("GraphError", py.get_type::<GraphError>())?;
@@ -709,5 +755,7 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
         "TransientScopeClosedError",
         py.get_type::<TransientScopeClosedError>(),
     )?;
+    m.add("ExternalError", py.get_type::<ExternalError>())?;
+    m.add("DispatchDeniedError", py.get_type::<DispatchDeniedError>())?;
     m.add("TemporaryFailure", py.get_type::<TemporaryFailure>())
 }

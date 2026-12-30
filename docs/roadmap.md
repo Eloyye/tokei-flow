@@ -2,7 +2,7 @@
 
 [Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md) · [Verification strategy](verification/strategy.md)
 
-**The first usable MVP ends at M3.** M0–M5 are merged. [M6 advanced interactive scheduling](milestones/M6-scheduling.md) is implemented with opt-in pools, priorities, transient preview scopes, and bounded speculative prefetch. Production partial inference and M7–M8 remain conditional on host evidence.
+**The first usable MVP ends at M3.** M0–M5 are merged. [M6 advanced interactive scheduling](milestones/M6-scheduling.md) is implemented with opt-in pools, priorities, transient preview scopes, and bounded speculative prefetch. [M7 authorized external execution](milestones/M7-external.md) is implemented against simulated providers only. Production partial inference, live external trials and M8 remain conditional on host evidence.
 
 | Milestone | Deliverable | Status | Prerequisite |
 |---|---|---|---|
@@ -13,7 +13,7 @@
 | M4 | Durable, pluggable result storage | Implemented ([M4 guide and findings](milestones/M4-persistence.md)) | Evidence of value across restarts |
 | M5 | Temporal coverage and worker-aware reuse | Implemented, synthetic profiles only ([M5 guide](milestones/M5-temporal.md)) | Measured opportunity and trustworthy input contracts |
 | M6 | Advanced interactive scheduling | Implemented, opt-in ([M6 guide and findings](milestones/M6-scheduling.md)) | Measured responsiveness or capacity problem |
-| M7 | External execution adapters | Conditional | Confirmed need, sole journal owner, recovery and approval contracts |
+| M7 | External execution adapters | Implemented, simulated providers only ([M7 guide and findings](milestones/M7-external.md)) | Confirmed need, sole journal owner, recovery and approval contracts |
 | M8 | Inspection, snapshots and wider adoption | Conditional | Demonstrated use and maintenance capacity for each addition |
 
 At each review, record the evidence, remaining risks and a decision to continue, revise, defer or stop. A failing correctness case blocks the affected path. Keep a conservative fallback while investigating.
@@ -96,6 +96,8 @@ Introduce configurable pools, dynamic priorities, transient preview scopes and b
 Integrate host executors behind immutable approval-bound plans. Exercise multiple backends, resource estimates, independent supersession policies and recovery adapters with simulated failures first. Existing pb-tokei submission and financial controls remain authoritative.
 
 **Continue** only after lost receipts, workspace switches, cancellation and restarts reconcile without uncontrolled dispatch. **Stop** when ownership or approval is uncertain. Any live trial requires a separate authorized environment and budget.
+
+**Outcome.** External work now has a single approval path that is separate from requests, retries and prefetch. The [M7 guide and findings](milestones/M7-external.md#verification) cover the simulated recovery trial, in which lost replies, rejections and repeated restarts produced no duplicate job. A host can own the journal, so existing pb-tokei submission and financial controls stay authoritative. No live provider was used.
 
 ## M8 · Tooling and maturity
 

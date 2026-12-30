@@ -111,10 +111,10 @@ python python/check_wheel.py
 
 ### Formal verification & exhaustive truth tables
 
-Three new pure M6 decision predicates in [`crates/tokeiflow/src/decision.rs`](../../crates/tokeiflow/src/decision.rs) are covered by exhaustive unit tests (1,024-state prefetch authorization table, 256-state M6 retention table, and queue selection/eviction cases) and three Kani formal proof harnesses (executed in CI on `main`):
+Three new pure M6 decision predicates in [`crates/tokeiflow/src/decision.rs`](../../crates/tokeiflow/src/decision.rs) are covered by exhaustive unit tests (2,048-state prefetch authorization table, 256-state M6 retention table, and queue selection/eviction cases) and three Kani formal proof harnesses (executed in CI on `main`):
 
 - `prove_m6_queue_selection_fairness_and_dominance`: proves demand strictly dominates speculative work, speculative capacity gates speculative dispatch, speculative eviction never selects demand, and an older `Background` job waiting `3 * aging_quantum` dispatches beats any newer `Critical` job regardless of that newer job's wait count.
-- `prove_m6_prefetch_authorization_soundness`: proves `PrefetchAuthDecision::Admit` holds if and only if all 10 opt-in, policy, memory-cache, readiness, conflict, failure, deduplication, and budget conditions hold.
+- `prove_m6_prefetch_authorization_soundness`: proves `PrefetchAuthDecision::Admit` holds if and only if all 11 opt-in, local-execution, policy, memory-cache, readiness, conflict, failure, deduplication, and budget conditions hold.
 - `prove_m6_retention_storage_isolation`: proves transient and provisional outputs never write to the authoritative `Catalog` or persistent `Storage`, and purely speculative outputs never write to persistent `Storage`.
 
 ### Synthetic trial (`scheduling_trial`)

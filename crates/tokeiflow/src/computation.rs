@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use crate::error::{ComputationError, GraphError, IdentityError};
 use crate::id::{
-    ComputationKind, PortName, Selection, SemanticVersion, TargetId, validate_identifier,
+    ComputationKind, ExecutionProfile, PortName, Selection, SemanticVersion, TargetId,
+    validate_identifier,
 };
 use crate::value::{CanonicalEncoder, EquivalenceContract, FlowValue, ValueEnvelope, ValueSchema};
 
@@ -345,6 +346,8 @@ pub type InteractiveComputationFn = Arc<
 enum ComputationExecutor {
     Pure(ComputationFn),
     Interactive(InteractiveComputationFn),
+    /// No local function exists. Only an authorized external submission can produce a result.
+    External(ExecutionProfile),
 }
 
 /// Registered contract and executable function for one kind of computation.
@@ -368,6 +371,7 @@ impl fmt::Debug for ComputationDefinition {
             .field("output_schema", &self.output_schema)
             .field("equivalence", &self.equivalence)
             .field("cache_policy", &self.cache_policy)
+            .field("external_profile", &self.external_profile())
             .finish_non_exhaustive()
     }
 }
@@ -431,9 +435,33 @@ impl ComputationDefinition {
         self.cache_policy
     }
 
+    /// Profile an external backend must offer, or `None` for a locally executed computation.
+    pub const fn external_profile(&self) -> Option<&ExecutionProfile> {
+        match &self.executor {
+            ComputationExecutor::External(profile) => Some(profile),
+            ComputationExecutor::Pure(_) | ComputationExecutor::Interactive(_) => None,
+        }
+    }
+
+    /// Whether results come only from authorized external execution (M7).
+    pub const fn is_external(&self) -> bool {
+        self.external_profile().is_some()
+    }
+
+    fn external_execution_required(&self) -> ComputationError {
+        ComputationError::execution_failed(
+            "external_execution_required",
+            format!(
+                "computation '{}' has no local implementation; dispatch an approved proposal",
+                self.kind
+            ),
+        )
+    }
+
     /// Invoke the registered pure function directly with a read-only [`Invocation`].
     ///
     /// Useful for independent clean-run reference evaluators that bypass engine caching.
+    /// External definitions hold no function, so invoking one always fails.
     pub fn invoke(&self, invocation: &Invocation<'_>) -> Result<ValueEnvelope, ComputationError> {
         match &self.executor {
             ComputationExecutor::Pure(func) => func(invocation),
@@ -442,6 +470,7 @@ impl ComputationDefinition {
                     crate::executor::ExecutionContext::detached(invocation.target().clone());
                 func(invocation, &detached)
             }
+            ComputationExecutor::External(_) => Err(self.external_execution_required()),
         }
     }
 
@@ -455,6 +484,7 @@ impl ComputationDefinition {
         match &self.executor {
             ComputationExecutor::Pure(func) => func(invocation),
             ComputationExecutor::Interactive(func) => func(invocation, context),
+            ComputationExecutor::External(_) => Err(self.external_execution_required()),
         }
     }
 }
@@ -574,6 +604,29 @@ impl ComputationBuilder {
             + 'static,
     {
         self.finalize(ComputationExecutor::Interactive(Arc::new(func)))
+    }
+
+    /// Finalize a definition whose results come only from an external backend (M7).
+    ///
+    /// The definition holds no local function. Requests, retries, subscriptions and prefetch
+    /// report that authorization is required; only [`crate::ExternalCoordinator`] can start
+    /// the work, from an approved proposal. `profile` names the versioned rules a backend must
+    /// satisfy and is part of the [`crate::ComputationKey`].
+    ///
+    /// Results must be retained, so [`CachePolicy::Disabled`] is rejected: it would discard
+    /// purchased work.
+    pub fn build_external(
+        self,
+        profile: impl Into<ExecutionProfile>,
+    ) -> Result<ComputationDefinition, GraphError> {
+        let profile = profile.into();
+        validate_identifier("execution_profile", profile.as_str())?;
+        if self.cache_policy == CachePolicy::Disabled {
+            return Err(GraphError::ExternalResultNotRetained {
+                computation: self.kind,
+            });
+        }
+        self.finalize(ComputationExecutor::External(profile))
     }
 
     fn finalize(self, executor: ComputationExecutor) -> Result<ComputationDefinition, GraphError> {

@@ -538,7 +538,8 @@ pub struct CleanVerification {
     pub current_artifact: Option<ArtifactId>,
     /// Exact artifact identity produced by the clean-run evaluation, if available.
     pub clean_artifact: Option<ArtifactId>,
-    /// Clean evaluation outcome (`"available"`, `"blocked"`, or `"failed"`).
+    /// Clean evaluation outcome (`"available"`, `"blocked"`, `"failed"`, or `"requires_external"`
+    /// when an authorized external result is missing, which a clean run never replaces).
     pub clean_outcome: String,
     /// Actionable explanation when `matches == false`.
     pub mismatch_detail: Option<String>,

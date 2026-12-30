@@ -386,6 +386,27 @@ impl fmt::Display for PrefetchId {
     }
 }
 
+string_id!(
+    /// Registered external execution backend, such as one cloud provider account (M7, Q51).
+    BackendId,
+    "backend"
+);
+
+string_id!(
+    /// Versioned rules an external backend must satisfy to produce a computation (M7, Q51).
+    ///
+    /// The profile is part of the [`ComputationKey`]. Two backends offering the same profile
+    /// are declared interchangeable by the host; different profiles never share results.
+    ExecutionProfile,
+    "execution_profile"
+);
+
+string_id!(
+    /// Identifier a provider assigned to one accepted remote job (M7, Q48).
+    RemoteJobId,
+    "remote_job"
+);
+
 /// Fixed-size 256-bit persistent cryptographic digest (BLAKE3).
 ///
 /// Immune to process-local hash randomization and platform endianness
@@ -559,4 +580,22 @@ digest_newtype!(
     /// Deterministic identity of a reviewed, side-effect-free [`crate::Plan`].
     PlanId,
     "plan"
+);
+
+digest_newtype!(
+    /// Identity of one immutable external execution proposal (M7, A11).
+    ///
+    /// Covers the exact work, backend revision, estimates, input revision and expiry. An
+    /// approval names this identity, so any change to the proposal needs a new approval.
+    ProposalId,
+    "proposal"
+);
+
+digest_newtype!(
+    /// Identity of one external submission, assigned before the provider is contacted (M7, A12).
+    ///
+    /// Providers receive it as the idempotency token. Each authorized dispatch gets a new one,
+    /// so an explicit retry can never be confused with the submission it replaces.
+    SubmissionId,
+    "submission"
 );

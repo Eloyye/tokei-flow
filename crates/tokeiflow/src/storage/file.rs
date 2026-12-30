@@ -1,4 +1,4 @@
-//! Single-writer adapter. Only the reserved cache directory belongs to us.
+//! Single-writer directory adapter. Only the reserved directory belongs to us.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -10,18 +10,20 @@ use rustix::fs::{FlockOperation, flock};
 use super::{MAX_INDEX, MAX_OBJECT, StorageAdapter, invalid};
 use crate::Digest;
 
+/// One exclusively locked directory. The result cache and the external job journal each own a
+/// separate one, so clearing a cache can never touch journaled obligations.
 #[derive(Debug)]
-pub(super) struct Files {
+pub(crate) struct Files {
     root: PathBuf,
     directory: File,
 }
 
 impl Files {
-    pub(super) fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path, reserved: &str) -> io::Result<Self> {
         if path.as_os_str().is_empty() || path.components().any(|c| c == Component::ParentDir) {
-            return Err(invalid("unsafe cache root"));
+            return Err(invalid("unsafe storage root"));
         }
-        let root = path.join(".tokeiflow");
+        let root = path.join(reserved);
         for dir in root.ancestors().filter(|p| !p.as_os_str().is_empty()) {
             if let Ok(meta) = dir.symlink_metadata()
                 && !meta.is_dir()
@@ -37,6 +39,25 @@ impl Files {
         Ok(Self { root, directory })
     }
 
+    /// Read a whole file by name, or none if it does not exist.
+    pub(crate) fn load(&self, name: &str, limit: u64) -> io::Result<Option<Vec<u8>>> {
+        match Self::read(&self.root.join(name), limit) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+            other => other.map(Some),
+        }
+    }
+
+    /// Remove a staging file left by a crash. Its rename never happened, so nothing refers to it.
+    pub(crate) fn discard_staging(&self) -> io::Result<()> {
+        let staging = self.root.join("pending");
+        match staging.symlink_metadata() {
+            Ok(meta) if meta.is_file() => fs::remove_file(staging),
+            Ok(_) => Err(invalid("unsafe staging file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
     fn read(path: &Path, limit: u64) -> io::Result<Vec<u8>> {
         let meta = path.symlink_metadata()?;
         if !meta.is_file() || meta.len() > limit {
@@ -50,7 +71,8 @@ impl Files {
         Ok(bytes)
     }
 
-    fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+    /// Durably replace a file. A crash exposes either the old or the new bytes.
+    pub(crate) fn replace(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
         let staging = self.root.join("pending");
         let destination = self.root.join(name);
         if let Ok(meta) = destination.symlink_metadata()
@@ -77,10 +99,7 @@ impl Files {
 
 impl StorageAdapter for Files {
     fn load_index(&self) -> io::Result<Option<Vec<u8>>> {
-        match Self::read(&self.root.join("index"), MAX_INDEX) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            other => other.map(Some),
-        }
+        self.load("index", MAX_INDEX)
     }
 
     fn commit_index(&self, bytes: &[u8]) -> io::Result<()> {

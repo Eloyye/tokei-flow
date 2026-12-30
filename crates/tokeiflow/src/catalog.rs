@@ -25,6 +25,8 @@ pub enum EvidenceOrigin {
     Computed,
     /// Supplied externally (for example, restored from a serialized representation).
     RestoredExternal,
+    /// Produced by an authorized external backend and verified against its recorded inputs (M7).
+    ExternalBackend,
 }
 
 /// Recorded dependency provenance for a single port of a cached computation.

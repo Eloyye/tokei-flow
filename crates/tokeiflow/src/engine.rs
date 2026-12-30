@@ -25,16 +25,16 @@ use crate::decision::{
 };
 use crate::error::{ComputationError, EvalError, IdentityError};
 use crate::explain::{
-    BlockReason, EvalOptions, EvaluationExplanation, EvaluationReport, ForceMode, InputChange,
-    MissReason, NodeEvaluation, NodeEvaluationStatus, NodePlan, NodePlanStatus, Plan, PlanOutcome,
-    PrunedEdge, ReconsiderationReason, ReuseSource, StorageIssue,
+    BlockReason, EvalOptions, EvaluationExplanation, EvaluationReport, ExternalStatus, ForceMode,
+    InputChange, MissReason, NodeEvaluation, NodeEvaluationStatus, NodePlan, NodePlanStatus, Plan,
+    PlanOutcome, PrunedEdge, ReconsiderationReason, ReuseSource, StorageIssue,
 };
 use crate::graph::{
     ComputationNode, DependencyGraph, GraphInspection, GraphNode, PortBinding, TypedNodeRef,
 };
 use crate::id::{
-    ArtifactId, AttemptId, ComputationKey, ContentDigest, EquivalenceDigest, Generation, NodeId,
-    PlanId, PortName, Revision, TargetId,
+    ArtifactId, AttemptId, ComputationKey, ContentDigest, EquivalenceDigest, ExecutionProfile,
+    Generation, NodeId, PlanId, PortName, Revision, TargetId,
 };
 use crate::input::{FailureInfo, InputSnapshot, InputState, InputStateKind, UnavailabilityReason};
 use crate::value::{
@@ -538,7 +538,8 @@ impl Engine {
                             node: comp.id.clone(),
                         }
                     })?;
-                    let force_this = should_force_node(options.force, &comp.id, &target_id_node);
+                    let force_this =
+                        should_force_node(options.force, def, &comp.id, &target_id_node);
                     let (plan_status, res_node) =
                         self.plan_computation_node(comp, def, &resolved, force_this);
                     encode_plan_step(&mut proposal, comp, def, &plan_status);
@@ -555,7 +556,7 @@ impl Engine {
             }
         }
 
-        let outcome = classify_plan_outcome(&node_plans[&target_id_node].status);
+        let outcome = classify_plan_outcome(&node_plans[&target_id_node].status, &node_plans);
         let plan_id = PlanId::from_digest(proposal.finish());
 
         Ok(Plan {
@@ -668,7 +669,8 @@ impl Engine {
                         .ok_or_else(|| EvalError::UnknownNode {
                             node: comp.id.clone(),
                         })?;
-                    let force_this = should_force_node(options.force, &comp.id, &target_node_id);
+                    let force_this =
+                        should_force_node(options.force, &def, &comp.id, &target_node_id);
                     let outcome = self.evaluate_computation_node(
                         comp,
                         &graph_node.target_id(),
@@ -897,15 +899,22 @@ impl Engine {
                             inspection.propagation,
                             !inspection.changed_inputs.is_empty(),
                         );
-                        (
-                            NodePlanStatus::Execute {
+                        let status = match def.external_profile() {
+                            Some(profile) => NodePlanStatus::RequiresExternal {
+                                computation_key: key,
+                                profile: profile.clone(),
+                                miss_reason,
+                                reconsideration,
+                                changed_inputs: inspection.changed_inputs,
+                            },
+                            None => NodePlanStatus::Execute {
                                 computation_key: key,
                                 miss_reason,
                                 reconsideration,
                                 changed_inputs: inspection.changed_inputs,
                             },
-                            ResolvedNode::Deferred,
-                        )
+                        };
+                        (status, ResolvedNode::Deferred)
                     }
                 }
             }
@@ -966,23 +975,35 @@ impl Engine {
                             force_this,
                         ))
                     }
-                    ReuseCheckOutcome::Miss(miss_cause) => self.execute_computation_node(
-                        comp,
-                        target_id,
-                        def,
-                        key,
-                        if force_this {
-                            MissReason::ForcedRecomputation
-                        } else {
-                            lookup.issue.map_or_else(
-                                || map_miss_reason(miss_cause, prior.is_none()),
-                                MissReason::Storage,
-                            )
-                        },
-                        prior.as_ref(),
-                        inspection,
-                        reuse_input,
-                    ),
+                    ReuseCheckOutcome::Miss(miss_cause) => match def.external_profile() {
+                        Some(profile) => Ok((
+                            NodeEvaluationStatus::Blocked {
+                                reasons: vec![external_result_required(
+                                    key,
+                                    profile,
+                                    ExternalStatus::default(),
+                                )],
+                            },
+                            ResolvedNode::Blocked,
+                        )),
+                        None => self.execute_computation_node(
+                            comp,
+                            target_id,
+                            def,
+                            key,
+                            if force_this {
+                                MissReason::ForcedRecomputation
+                            } else {
+                                lookup.issue.map_or_else(
+                                    || map_miss_reason(miss_cause, prior.is_none()),
+                                    MissReason::Storage,
+                                )
+                            },
+                            prior.as_ref(),
+                            inspection,
+                            reuse_input,
+                        ),
+                    },
                 }
             }
         }
@@ -1203,8 +1224,20 @@ pub(crate) fn needs_provenance_repair(reuse_input: ReuseCheckInput) -> bool {
     )
 }
 
-fn classify_plan_outcome(status: &NodePlanStatus) -> PlanOutcome {
+fn classify_plan_outcome(
+    status: &NodePlanStatus,
+    reachable: &BTreeMap<NodeId, NodePlan>,
+) -> PlanOutcome {
     match status {
+        NodePlanStatus::RequiresExternal { .. } => PlanOutcome::NeedsExternalExecution,
+        // Every planned node is an ancestor of the target, so one external gap is enough.
+        NodePlanStatus::Deferred { .. }
+            if reachable
+                .values()
+                .any(|node| matches!(node.status, NodePlanStatus::RequiresExternal { .. })) =>
+        {
+            PlanOutcome::NeedsExternalExecution
+        }
         NodePlanStatus::Blocked { .. }
         | NodePlanStatus::Input {
             state:
@@ -1788,6 +1821,18 @@ pub(crate) fn determine_reuse_source(
     }
 }
 
+pub(crate) fn external_result_required(
+    computation_key: ComputationKey,
+    profile: &ExecutionProfile,
+    status: ExternalStatus,
+) -> BlockReason {
+    BlockReason::ExternalResultRequired {
+        computation_key,
+        profile: profile.clone(),
+        status,
+    }
+}
+
 pub(crate) fn conflict_block_reasons(
     slot: Option<&CatalogSlot>,
     key: ComputationKey,
@@ -1807,7 +1852,17 @@ pub(crate) fn conflict_block_reasons(
     }
 }
 
-pub(crate) fn should_force_node(mode: ForceMode, node: &NodeId, target: &NodeId) -> bool {
+/// Forcing recomputes local work only. Repeating an external submission costs money or remote
+/// capacity, so it needs a forced proposal and a new approval instead (M7).
+pub(crate) fn should_force_node(
+    mode: ForceMode,
+    def: &ComputationDefinition,
+    node: &NodeId,
+    target: &NodeId,
+) -> bool {
+    if def.is_external() {
+        return false;
+    }
     match mode {
         ForceMode::None => false,
         ForceMode::TargetOnly => node == target,
@@ -1906,6 +1961,12 @@ fn encode_computation_header(
     def.equivalence().descriptor().encode_into(enc);
     comp.scope.encode_into(enc);
     comp.parameters.encode_into(enc);
+    // Local definitions append nothing, so their existing keys are unchanged. Every caller
+    // writes a map header next, which cannot be confused with this tag.
+    if let Some(profile) = def.external_profile() {
+        enc.write_tag(0xE0);
+        enc.write_str(profile.as_str());
+    }
 }
 
 fn plan_encoder(
@@ -1998,6 +2059,15 @@ fn encode_plan_step(
         } => {
             enc.write_tag(2);
             enc.write_bytes(computation_key.as_bytes());
+        }
+        NodePlanStatus::RequiresExternal {
+            computation_key,
+            profile,
+            ..
+        } => {
+            enc.write_tag(6);
+            enc.write_bytes(computation_key.as_bytes());
+            enc.write_str(profile.as_str());
         }
         NodePlanStatus::Deferred { .. } | NodePlanStatus::Blocked { .. } => {
             // No key exists yet. Bind the declaration directly. Waiting ports and

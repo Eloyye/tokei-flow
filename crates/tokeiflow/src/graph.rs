@@ -20,8 +20,8 @@ use petgraph::graph::{DiGraph, NodeIndex};
 use crate::computation::{ComputationDefinition, Parameters, PortKind, Scope};
 use crate::error::{GraphError, IdentityError};
 use crate::id::{
-    ComputationKind, NodeId, PortName, Selection, SemanticVersion, TargetId, WorkspaceId,
-    validate_identifier,
+    ComputationKind, ExecutionProfile, NodeId, PortName, Selection, SemanticVersion, TargetId,
+    WorkspaceId, validate_identifier,
 };
 use crate::input::{InputState, UnavailabilityReason};
 use crate::value::{EquivalenceContractDescriptor, FlowValue, ValueEnvelope, ValueSchema};
@@ -845,6 +845,7 @@ impl DependencyGraph {
                 output_schema: def.output_schema().clone(),
                 equivalence: def.equivalence().descriptor(),
                 cache_policy: def.cache_policy(),
+                external_profile: def.external_profile().cloned(),
                 ports: def
                     .ports()
                     .values()
@@ -956,6 +957,13 @@ pub struct DefinitionSummary {
     pub equivalence: EquivalenceContractDescriptor,
     /// Caching policy.
     pub cache_policy: crate::computation::CachePolicy,
+    /// Profile an external backend must offer. Absent for local computations, and in exports
+    /// written before external execution existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub external_profile: Option<ExecutionProfile>,
     /// Input port specifications.
     pub ports: Vec<PortSummary>,
 }

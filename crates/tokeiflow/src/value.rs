@@ -40,6 +40,9 @@ pub(crate) mod domains {
     pub(crate) const COMPUTATION_KEY: &str = "tokeiflow.v1.computation.key";
     pub(crate) const PROVISIONAL_KEY: &str = "tokeiflow.v1.provisional.key";
     pub(crate) const PLAN_ID: &str = "tokeiflow.v2.plan.id";
+    pub(crate) const PROPOSAL_ID: &str = "tokeiflow.v1.proposal.id";
+    pub(crate) const SUBMISSION_ID: &str = "tokeiflow.v1.submission.id";
+    pub(crate) const SESSION_NONCE: &str = "tokeiflow.v1.session.nonce";
 }
 
 /// Stable, cross-language schema descriptor for input and output values.

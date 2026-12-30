@@ -21,18 +21,20 @@ use crate::decision::{
 use crate::engine::{
     Engine, NodeBinding, build_reuse_check_input, computation_error_to_failure,
     compute_computation_key, compute_provisional_key, conflict_block_reasons,
-    determine_reuse_source, needs_provenance_repair, should_force_node, validate_output,
+    determine_reuse_source, external_result_required, needs_provenance_repair, should_force_node,
+    validate_output,
 };
 use crate::error::{ComputationError, CoordinatorError, EvalError};
 use crate::executor::{
     CancellationToken, CompletionSink, ExecutionAdapter, ExecutionJob, ExecutionOutcome,
     ProgressReporter,
 };
-use crate::explain::{BlockReason, ForceMode, PrunedEdge, ReuseSource};
+use crate::explain::{BlockReason, ExternalStatus, ForceMode, PrunedEdge, ReuseSource};
 use crate::graph::{ComputationNode, DependencyGraph, GraphNode, PortBinding};
 use crate::id::{
-    ArtifactId, AttemptId, ComputationKey, EquivalenceDigest, Generation, NodeId, PoolId, PortName,
-    PrefetchId, RequestId, Revision, SessionEpoch, SubscriptionId, TransientScopeId, WorkspaceId,
+    ArtifactId, AttemptId, ComputationKey, EquivalenceDigest, ExecutionProfile, Generation, NodeId,
+    PoolId, PortName, PrefetchId, RequestId, Revision, SessionEpoch, SubscriptionId,
+    TransientScopeId, WorkspaceId,
 };
 use crate::input::{FailureInfo, InputState, UnavailabilityReason};
 use crate::policy::{
@@ -86,6 +88,15 @@ pub(super) struct PublishedProvisional {
 pub(super) struct LatchedFailure {
     pub(super) failure: FailureInfo,
     pub(super) auto_retries_used: u32,
+}
+
+/// Last reported state of an external submission for one key (M7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalState {
+    /// A submission exists and its result has not been published here.
+    Submitted(ExternalStatus),
+    /// The most recent submission ended without a usable result.
+    Failed(FailureInfo),
 }
 
 #[derive(Clone, Debug)]
@@ -199,6 +210,7 @@ pub(super) struct ActiveAttempt {
     pub(super) consumers: BTreeSet<ConsumerRef>,
     pub(super) dependent_targets: BTreeSet<NodeId>,
     pub(super) prior_binding: Option<NodeBinding>,
+    pub(super) origin: EvidenceOrigin,
 }
 
 pub(super) struct QueuedJob {
@@ -537,6 +549,9 @@ pub(super) struct CoordinatorState {
     pub(super) last_good: BTreeMap<NodeId, LastGoodEvidence>,
     pub(super) targets: BTreeMap<NodeId, TargetRuntime>,
     pub(super) latched_failures: BTreeMap<(NodeId, ComputationKey), LatchedFailure>,
+    /// Submissions reported by the external coordinator (M7). Read-only here: an entry can
+    /// explain why a result is missing, but nothing in this module can start external work.
+    pub(super) external: BTreeMap<(WorkspaceId, ComputationKey), ExternalState>,
     pub(super) attempts: BTreeMap<AttemptId, ActiveAttempt>,
     pub(super) in_flight_by_key: BTreeMap<(WorkspaceId, ComputationKey, bool), AttemptId>,
     pub(super) pools: BTreeMap<PoolId, PoolRuntime>,
@@ -988,6 +1003,7 @@ impl CoordinatorState {
             last_good,
             targets,
             latched_failures: BTreeMap::new(),
+            external: BTreeMap::new(),
             attempts: BTreeMap::new(),
             in_flight_by_key: BTreeMap::new(),
             pools,
@@ -1404,7 +1420,7 @@ impl CoordinatorState {
         }
     }
 
-    fn notify_target_state_changed(
+    pub(super) fn notify_target_state_changed(
         &mut self,
         node: &NodeId,
         now: Duration,
@@ -1805,7 +1821,7 @@ impl CoordinatorState {
                             reason: UnavailabilityReason::Pending { .. },
                             ..
                         }
-                    )
+                    ) || is_submitted_external(r)
                 }) || self.has_pending_or_running_upstream(target_node, walked);
                 if any_failed {
                     StrictReadStatus::Failed
@@ -2003,22 +2019,13 @@ impl CoordinatorState {
             }
             WalkNode::Running { attempt_id, .. } => {
                 running_upstream_attempts.push(*attempt_id);
-                block_reasons.push(BlockReason::UnavailableDependency {
-                    port: port_name.clone(),
-                    upstream: up_id.clone(),
-                    reason: UnavailabilityReason::Pending {
-                        desired: Some(format!("gen:{}", self.target_gen(up_id).get())),
-                    },
-                });
+                block_reasons.push(self.pending_dependency(port_name, up_id));
             }
             WalkNode::Debouncing { .. } => {
-                block_reasons.push(BlockReason::UnavailableDependency {
-                    port: port_name.clone(),
-                    upstream: up_id.clone(),
-                    reason: UnavailabilityReason::Pending {
-                        desired: Some(format!("gen:{}", self.target_gen(up_id).get())),
-                    },
-                });
+                block_reasons.push(self.pending_dependency(port_name, up_id));
+            }
+            WalkNode::Blocked { reasons } if reasons.iter().any(is_submitted_external) => {
+                block_reasons.push(self.pending_dependency(port_name, up_id));
             }
             _ => {
                 block_reasons.push(BlockReason::UpstreamBlocked {
@@ -2026,6 +2033,37 @@ impl CoordinatorState {
                     upstream: up_id.clone(),
                 });
             }
+        }
+    }
+
+    fn pending_dependency(&self, port: &PortName, upstream: &NodeId) -> BlockReason {
+        BlockReason::UnavailableDependency {
+            port: port.clone(),
+            upstream: upstream.clone(),
+            reason: UnavailabilityReason::Pending {
+                desired: Some(format!("gen:{}", self.target_gen(upstream).get())),
+            },
+        }
+    }
+
+    /// Explain why an external result is missing. This never starts work.
+    pub(super) fn external_walk(
+        &self,
+        comp: &ComputationNode,
+        profile: &ExecutionProfile,
+        key: ComputationKey,
+    ) -> WalkNode {
+        let status = match self.external.get(&(comp.workspace.clone(), key)) {
+            Some(ExternalState::Failed(failure)) => {
+                return WalkNode::Failed {
+                    failure: failure.clone(),
+                };
+            }
+            Some(ExternalState::Submitted(status)) => *status,
+            None => ExternalStatus::default(),
+        };
+        WalkNode::Blocked {
+            reasons: vec![external_result_required(key, profile, status)],
         }
     }
 
@@ -2118,6 +2156,10 @@ impl CoordinatorState {
             }
         }
 
+        if let Some(profile) = def.external_profile() {
+            return self.external_walk(comp, profile, key);
+        }
+
         if let Some(&att_id) = self
             .in_flight_by_key
             .get(&(comp.workspace.clone(), key, false))
@@ -2184,7 +2226,7 @@ impl CoordinatorState {
                     else {
                         continue;
                     };
-                    let force_this = should_force_node(force, &comp.id, target_node);
+                    let force_this = should_force_node(force, &def, &comp.id, target_node);
                     let r = self.step_computation_node_strict(
                         &comp,
                         &def,
@@ -2358,12 +2400,19 @@ impl CoordinatorState {
             ReuseCheckOutcome::Miss(_) => {}
         }
 
+        // A local target recomputes after its value is evicted. Repeating external work would
+        // cost money, so its published value stays valid for direct requests too.
         if !force_this
-            && requesting_target != &comp.id
+            && (requesting_target != &comp.id || def.is_external())
             && slot.is_none()
             && let Some(current) = self.published_value(comp, def, key)
         {
             return Ok(current);
+        }
+
+        // No request, retry, subscription or manual trigger can start external work (A11).
+        if let Some(profile) = def.external_profile() {
+            return Ok(self.external_walk(comp, profile, key));
         }
 
         // Coalesce with an active compatible in-flight attempt (promoting speculative prefetch if matched)!
@@ -2740,6 +2789,7 @@ impl CoordinatorState {
                 consumers: consumer_set,
                 dependent_targets: dep_targets,
                 prior_binding,
+                origin: EvidenceOrigin::Computed,
             },
         );
         self.in_flight_by_key
@@ -2837,6 +2887,10 @@ impl CoordinatorState {
         let PreviewPolicy::Enabled(rule) = self.policy_for(&comp.id).preview else {
             return None;
         };
+        // A preview of an external node would itself be external work.
+        if def.is_external() {
+            return None;
+        }
 
         let mut acc = PreviewAccumulator::default();
         for (port_name, port_spec) in def.ports() {
@@ -3042,6 +3096,19 @@ impl CoordinatorState {
                         return Some((
                             ProvisionalReason::UpstreamPending,
                             desired.clone(),
+                            None,
+                            rule.allow_on_pending,
+                        ));
+                    }
+                    if let BlockReason::ExternalResultRequired { status, .. } = r {
+                        let reason = if status.is_submitted() {
+                            ProvisionalReason::UpstreamRunning
+                        } else {
+                            ProvisionalReason::UpstreamPending
+                        };
+                        return Some((
+                            reason,
+                            Some(format!("gen:{}", self.target_gen(up_id).get())),
                             None,
                             rule.allow_on_pending,
                         ));
@@ -3588,7 +3655,7 @@ impl CoordinatorState {
                     equivalence_contract: equiv_contract.clone(),
                     equivalence_digest: equiv_digest,
                     dependencies: att.dependencies.clone(),
-                    origin: EvidenceOrigin::Computed,
+                    origin: att.origin,
                 };
                 match self.engine.catalog_mut().retain_result(
                     entry,
@@ -3710,7 +3777,7 @@ impl CoordinatorState {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn publish_strict_success(
+    pub(super) fn publish_strict_success(
         &mut self,
         att: &ActiveAttempt,
         comp: &ComputationNode,
@@ -3812,7 +3879,7 @@ impl CoordinatorState {
         }
     }
 
-    fn fail_requests_on_conflict(
+    pub(super) fn fail_requests_on_conflict(
         &mut self,
         node: &NodeId,
         conflict: &crate::catalog::CatalogConflict,
@@ -3845,6 +3912,17 @@ impl CoordinatorState {
         def: &ComputationDefinition,
         now: Duration,
     ) -> Option<ComputationKey> {
+        let deps = self.current_dependencies(comp, def, now)?;
+        Some(compute_computation_key(comp, def, &deps))
+    }
+
+    /// Evidence a node would consume now, or `None` while an input is not ready.
+    pub(super) fn current_dependencies(
+        &self,
+        comp: &ComputationNode,
+        def: &ComputationDefinition,
+        now: Duration,
+    ) -> Option<BTreeMap<PortName, DependencyEvidence>> {
         let (walked, _) = self.walk_strict_readonly(&comp.id, now);
         let mut deps = BTreeMap::new();
         for (port_name, port_spec) in def.ports() {
@@ -3879,10 +3957,10 @@ impl CoordinatorState {
                 },
             }
         }
-        Some(compute_computation_key(comp, def, &deps))
+        Some(deps)
     }
 
-    fn advance_demanded_target(
+    pub(super) fn advance_demanded_target(
         &mut self,
         target_node: &NodeId,
         now: Duration,
@@ -4416,6 +4494,13 @@ impl PreviewAccumulator {
             failure,
         });
     }
+}
+
+const fn is_submitted_external(reason: &BlockReason) -> bool {
+    matches!(
+        reason,
+        BlockReason::ExternalResultRequired { status, .. } if status.is_submitted()
+    )
 }
 
 fn check_pruned_edge(

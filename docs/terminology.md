@@ -19,6 +19,12 @@
 | Adapter | Code connecting application data, storage or execution to the library's contract. |
 | Coalescing | Sharing one compatible execution among multiple consumers. |
 | Change pruning | Stopping propagation along an edge when the upstream result remains equivalent. |
+| Execution profile | Named rules an external backend must satisfy to run a computation. Part of the computation's identity. |
+| Proposal | An immutable description of external work that is missing now, with estimates. Making one starts nothing. |
+| Approval | The host's permission to dispatch one proposal once, before it expires. |
+| Submission | One recorded attempt to have a backend run one item. It is uncertain until the provider confirms an outcome. |
+| Journal | The durable record of submissions. It has one owner and is separate from result caches. |
+| Reconcile | Ask providers about recorded submissions and publish verified results. |
 | Deferred decision | A downstream decision awaiting an upstream result. A deferred roadmap item instead denotes work outside the MVP. |
 
 ## Identity and freshness

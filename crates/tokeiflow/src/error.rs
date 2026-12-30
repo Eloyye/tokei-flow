@@ -126,6 +126,13 @@ pub enum GraphError {
         actual: Box<ValueSchema>,
     },
 
+    /// An external computation disabled result retention, which would discard purchased work.
+    #[error("external computation '{computation}' must retain its results")]
+    ExternalResultNotRetained {
+        /// Computation definition kind.
+        computation: ComputationKind,
+    },
+
     /// A computation node referenced a [`ComputationKind`] that was not registered.
     #[error("node '{node}' references unregistered computation kind '{kind}'")]
     UnknownComputationKind {

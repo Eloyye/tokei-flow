@@ -5,6 +5,7 @@
 //! without holding coordinator state across blocking I/O, algorithm execution, or
 //! application callbacks (RFC 0001 §5, Q66).
 
+mod external;
 mod scheduling;
 mod state;
 mod types;
@@ -39,6 +40,9 @@ use state::{
     CoordinatorState, OutboundAction, PreviewEnsureOutcome, RequestSlot, SubscriptionInbox,
     TargetStepOutcome, TimerControl,
 };
+
+pub(crate) use external::{ExternalActions, ExternalCandidate};
+pub(crate) use state::ExternalState;
 
 pub use types::{
     ActualInputRef, CleanVerification, CoordinatorEvent, DesiredInput, EventKind, Freshness,
@@ -425,7 +429,8 @@ impl Coordinator {
         let req_id = RequestId(st.next_request_id);
         let slot = RequestSlot::new();
 
-        if options.force != ForceMode::None {
+        // Forcing never repeats external work, so it must not retire its published result either.
+        if options.force != ForceMode::None && !st.is_external_node(node_id) {
             st.advance_target_generation(node_id, actions);
         }
         let generation = st.target_gen(node_id);
@@ -781,6 +786,14 @@ impl Coordinator {
                 });
                 ("failed".to_owned(), None, eq, detail)
             }
+            CleanNodeEval::RequiresExternal(node) => (
+                "requires_external".to_owned(),
+                None,
+                current_artifact.is_none(),
+                Some(format!(
+                    "external computation '{node}' cannot be repeated by a clean evaluation"
+                )),
+            ),
             CleanNodeEval::Blocked => {
                 let eq = current_artifact.is_none();
                 let detail = (!eq).then(|| {
@@ -2072,6 +2085,8 @@ impl PrefetchReceipt {
 enum CleanNodeEval {
     Available(ValueEnvelope),
     Failed(FailureInfo),
+    /// An external result is needed. Clean evaluation must never pay to repeat it (M7).
+    RequiresExternal(NodeId),
     Blocked,
 }
 
@@ -2111,6 +2126,7 @@ fn evaluate_clean_comp(
     };
     let mut inputs = BTreeMap::new();
     let mut failed: Option<FailureInfo> = None;
+    let mut external = None;
     let mut blocked = false;
 
     for (port_name, port_spec) in def.ports() {
@@ -2145,6 +2161,10 @@ fn evaluate_clean_comp(
                         failed.get_or_insert(f);
                         blocked = true;
                     }
+                    CleanNodeEval::RequiresExternal(node) => {
+                        external.get_or_insert(node);
+                        blocked = true;
+                    }
                     CleanNodeEval::Blocked => blocked = true,
                 }
             }
@@ -2152,7 +2172,14 @@ fn evaluate_clean_comp(
     }
 
     if blocked {
-        return failed.map_or(CleanNodeEval::Blocked, CleanNodeEval::Failed);
+        return match (failed, external) {
+            (Some(failure), _) => CleanNodeEval::Failed(failure),
+            (None, Some(node)) => CleanNodeEval::RequiresExternal(node),
+            (None, None) => CleanNodeEval::Blocked,
+        };
+    }
+    if def.is_external() {
+        return CleanNodeEval::RequiresExternal(comp.id.clone());
     }
     let target_id = gn.target_id();
     let inv = Invocation::new(&target_id, &comp.scope, &comp.parameters, &inputs);
