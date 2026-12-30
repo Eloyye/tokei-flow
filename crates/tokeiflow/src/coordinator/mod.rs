@@ -78,6 +78,24 @@ impl Coordinator {
         )
     }
 
+    /// Use the default executor and clock with a durable result store.
+    #[cfg(feature = "storage")]
+    pub fn with_storage(
+        graph: DependencyGraph,
+        config: CoordinatorConfig,
+        storage: crate::Storage,
+    ) -> Result<Self, CoordinatorError> {
+        config.validate()?;
+        let executor = Arc::new(ThreadPoolExecutor::new(config.max_concurrency));
+        Self::with_adapters(
+            graph,
+            Catalog::with_storage(storage),
+            config,
+            executor,
+            Arc::new(SystemClock::new()),
+        )
+    }
+
     /// Construct a [`Coordinator`] carrying over an existing [`Catalog`] and using custom
     /// host-supplied [`ExecutionAdapter`] and [`Clock`] implementations.
     pub fn with_adapters(

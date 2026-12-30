@@ -569,8 +569,10 @@ dependencies = [
  "blake3",
  "petgraph",
  "proptest",
+ "rustix",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror",
 ]
 

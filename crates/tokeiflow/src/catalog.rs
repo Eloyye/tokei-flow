@@ -7,12 +7,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::CachePolicy;
 use crate::decision::{ConflictCheckResult, check_evidence_conflict};
 use crate::id::{
     ArtifactId, AttemptId, ComputationKey, ComputationKind, ContentDigest, EquivalenceDigest,
     NodeId, PortName, SemanticVersion, TargetId, WorkspaceId,
 };
 use crate::input::InputStateKind;
+use crate::retention::{Candidate, victims};
 use crate::value::{EquivalenceContractDescriptor, ValueEnvelope, ValueSchema};
 
 /// How a piece of evidence entered the in-memory catalog.
@@ -173,12 +175,93 @@ pub struct Catalog {
     // Only validated slots own artifacts. Several distinct keys can share one output.
     artifacts: BTreeMap<ArtifactId, BTreeSet<ComputationKey>>,
     last_attempt: u64,
+    budget: Option<u64>,
+    clock: u64,
+    recent: BTreeMap<ComputationKey, u64>,
+    pins: BTreeSet<ComputationKey>,
+    #[cfg(feature = "storage")]
+    pub(crate) storage: Option<crate::Storage>,
 }
 
 impl Catalog {
     /// Create an empty in-memory catalog.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Attach a durable tier. Clones share this handle, but not memory entries.
+    #[cfg(feature = "storage")]
+    pub fn with_storage(storage: crate::Storage) -> Self {
+        Self {
+            storage: Some(storage),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) const fn byte_budget(&self) -> Option<u64> {
+        self.budget
+    }
+
+    /// Limit resident evidence by canonical encoded bytes. Live result handles
+    /// and the coordinator's current publications are independent of eviction.
+    pub fn set_byte_budget(&mut self, budget: u64) {
+        self.budget = Some(budget);
+        self.evict();
+    }
+
+    /// Protect or release a resident key and its retained dependency closure.
+    pub fn set_pinned(&mut self, key: ComputationKey, pinned: bool) -> bool {
+        if !self.recent.contains_key(&key) {
+            return false;
+        }
+        if pinned {
+            self.pins.insert(key);
+        } else {
+            self.pins.remove(&key);
+            self.evict();
+        }
+        true
+    }
+
+    fn evict(&mut self) {
+        let Some(budget) = self.budget else { return };
+        let entries = self.entries.iter().filter_map(|(&key, slot)| match slot {
+            CatalogSlot::Validated(entry) => Some(Candidate {
+                key,
+                artifact: entry.value.artifact_id(),
+                dependencies: &entry.dependencies,
+                protected: self.pins.contains(&key),
+                bytes: entry.value.encoded_bytes,
+                recent: self.recent[&key],
+            }),
+            CatalogSlot::Conflicted(_) => None,
+        });
+        for key in victims(entries, budget) {
+            self.invalidate_key(&key);
+        }
+    }
+
+    fn touch(&mut self, key: ComputationKey) {
+        self.clock = self.clock.saturating_add(1);
+        self.recent.insert(key, self.clock);
+    }
+
+    pub(crate) fn reused(&mut self, entry: &CatalogEntry, policy: CachePolicy) {
+        let key = entry.computation_key;
+        #[cfg(feature = "storage")]
+        if policy.persistent()
+            && let Some(store) = &self.storage
+        {
+            store.touch(key);
+        }
+        if policy.memory() {
+            if self.entries.contains_key(&key) {
+                self.touch(key);
+            } else {
+                // Promotion after successful verification of durable evidence.
+                let _ = self.record(entry.clone());
+            }
+        }
     }
 
     /// Monotonic version bumped whenever the catalog changes.
@@ -211,6 +294,8 @@ impl Catalog {
     }
 
     fn unlink_artifact(&mut self, id: ArtifactId, key: &ComputationKey) {
+        self.recent.remove(key);
+        self.pins.remove(key);
         if let Some(keys) = self.artifacts.get_mut(&id) {
             keys.remove(key);
             if keys.is_empty() {
@@ -226,9 +311,47 @@ impl Catalog {
         Some(AttemptId(self.last_attempt))
     }
 
+    pub(crate) fn quarantine(&mut self, conflict: CatalogConflict) {
+        let key = conflict.computation_key;
+        self.invalidate_key(&key);
+        self.entries.insert(key, CatalogSlot::Conflicted(conflict));
+        self.version = self.version.saturating_add(1);
+    }
+
+    pub(crate) fn retain_result(
+        &mut self,
+        entry: CatalogEntry,
+        repair: bool,
+        policy: CachePolicy,
+    ) -> Result<(), CatalogConflict> {
+        let key = entry.computation_key;
+        if !policy.persistent() {
+            return self.record_recomputed(entry, repair);
+        }
+        if (policy.memory()
+            || entry.origin == EvidenceOrigin::RestoredExternal
+            || self.get(&key).is_some())
+            && let Err(conflict) = self.record_recomputed(entry.clone(), repair)
+        {
+            #[cfg(feature = "storage")]
+            if let Some(store) = &self.storage {
+                store.quarantine(&conflict);
+            }
+            return Err(conflict);
+        }
+        #[cfg(feature = "storage")]
+        if let Some(store) = &self.storage
+            && let Err(conflict) = store.record(&entry)
+        {
+            self.quarantine(conflict.clone());
+            return Err(conflict);
+        }
+        Ok(())
+    }
+
     /// Repair incompatible metadata only when local execution confirms the exact payload.
     /// A different payload still goes through normal conflict quarantine.
-    pub(crate) fn record_recomputed(
+    fn record_recomputed(
         &mut self,
         entry: CatalogEntry,
         repair: bool,
@@ -239,6 +362,9 @@ impl Catalog {
             && previous.value.content_digest() == entry.value.content_digest()
         {
             **previous = entry;
+            let key = previous.computation_key;
+            self.touch(key);
+            self.evict();
             self.version = self.version.saturating_add(1);
             return Ok(());
         }
@@ -263,12 +389,17 @@ impl Catalog {
                 self.entries
                     .insert(key, CatalogSlot::Validated(Box::new(entry)));
                 self.version = self.version.saturating_add(1);
+                self.touch(key);
+                self.evict();
                 Ok(CatalogInsertOutcome::Inserted)
             }
             Some(CatalogSlot::Validated(existing)) => {
                 let exact_matches = existing.value.content_digest() == entry.value.content_digest();
                 match check_evidence_conflict(true, exact_matches) {
-                    ConflictCheckResult::Consistent => Ok(CatalogInsertOutcome::AlreadyConsistent),
+                    ConflictCheckResult::Consistent => {
+                        self.touch(key);
+                        Ok(CatalogInsertOutcome::AlreadyConsistent)
+                    }
                     ConflictCheckResult::Conflict => {
                         let conflict = CatalogConflict {
                             computation_key: key,
@@ -277,10 +408,7 @@ impl Catalog {
                             observed_artifact: entry.value.artifact_id(),
                             observed_origin: entry.origin,
                         };
-                        self.unlink_artifact(conflict.existing_artifact, &key);
-                        self.entries
-                            .insert(key, CatalogSlot::Conflicted(conflict.clone()));
-                        self.version = self.version.saturating_add(1);
+                        self.quarantine(conflict.clone());
                         Err(conflict)
                     }
                     ConflictCheckResult::DistinctKeys => unreachable!("key matched lookup"),
@@ -305,6 +433,14 @@ impl Catalog {
 
     /// Remove all validated entries originally produced by `node`.
     pub fn invalidate_node(&mut self, node: &NodeId) -> usize {
+        self.discard_node(node, BTreeSet::new())
+    }
+
+    pub(crate) fn discard_node(
+        &mut self,
+        node: &NodeId,
+        mut removed: BTreeSet<ComputationKey>,
+    ) -> usize {
         let mut discarded = Vec::new();
         self.entries.retain(|key, slot| {
             if let CatalogSlot::Validated(entry) = slot
@@ -315,20 +451,22 @@ impl Catalog {
             }
             true
         });
-        let removed = discarded.len();
-        for (id, key) in discarded {
-            self.unlink_artifact(id, &key);
-        }
-        if removed > 0 {
+        if !discarded.is_empty() {
             self.version = self.version.saturating_add(1);
         }
-        removed
+        for (id, key) in discarded {
+            self.unlink_artifact(id, &key);
+            removed.insert(key);
+        }
+        removed.len()
     }
 
     /// Clear all cached entries and conflicts.
     pub fn clear(&mut self) {
         if !self.entries.is_empty() || !self.artifacts.is_empty() {
             self.entries.clear();
+            self.recent.clear();
+            self.pins.clear();
             self.artifacts.clear();
             self.version = self.version.saturating_add(1);
         }
@@ -337,25 +475,14 @@ impl Catalog {
     /// Produce a structured, serializable inspection snapshot of the catalog
     /// without exposing raw payload contents.
     pub fn inspect(&self) -> CatalogInspection {
+        let mut bytes = 0;
         let mut validated = Vec::new();
         let mut conflicts = Vec::new();
         for slot in self.entries.values() {
             match slot {
                 CatalogSlot::Validated(entry) => {
-                    validated.push(CatalogEntrySummary {
-                        computation_key: entry.computation_key,
-                        workspace: entry.workspace.clone(),
-                        computation_kind: entry.computation_kind.clone(),
-                        computation_version: entry.computation_version,
-                        origin_target: entry.origin_target.clone(),
-                        attempt_id: entry.attempt_id,
-                        artifact_id: entry.value.artifact_id(),
-                        output_schema: entry.value.schema().clone(),
-                        equivalence_contract: entry.equivalence_contract.clone(),
-                        equivalence_digest: entry.equivalence_digest,
-                        origin: entry.origin,
-                        dependencies: entry.dependencies.clone(),
-                    });
+                    bytes += entry.value.encoded_bytes;
+                    validated.push(CatalogEntrySummary::from(entry.as_ref()));
                 }
                 CatalogSlot::Conflicted(conflict) => {
                     conflicts.push(conflict.clone());
@@ -364,6 +491,10 @@ impl Catalog {
         }
         CatalogInspection {
             version: self.version,
+            bytes,
+            budget: self.budget,
+            pressure: bytes.saturating_sub(self.budget.unwrap_or(u64::MAX)),
+            pinned: self.pins.clone(),
             validated_count: validated.len(),
             conflict_count: conflicts.len(),
             validated,
@@ -406,6 +537,14 @@ pub struct CatalogEntrySummary {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CatalogInspection {
+    /// Canonical encoded bytes retained by validated slots.
+    pub bytes: u64,
+    /// Optional resident byte limit.
+    pub budget: Option<u64>,
+    /// Bytes retained above the configured budget.
+    pub pressure: u64,
+    /// Explicitly protected memory keys.
+    pub pinned: BTreeSet<ComputationKey>,
     /// Current catalog version.
     pub version: u64,
     /// Number of validated entries.
@@ -416,4 +555,23 @@ pub struct CatalogInspection {
     pub validated: Vec<CatalogEntrySummary>,
     /// All quarantined conflicts in deterministic key order.
     pub conflicts: Vec<CatalogConflict>,
+}
+
+impl From<&CatalogEntry> for CatalogEntrySummary {
+    fn from(entry: &CatalogEntry) -> Self {
+        Self {
+            computation_key: entry.computation_key,
+            workspace: entry.workspace.clone(),
+            computation_kind: entry.computation_kind.clone(),
+            computation_version: entry.computation_version,
+            origin_target: entry.origin_target.clone(),
+            attempt_id: entry.attempt_id,
+            artifact_id: entry.value.artifact_id(),
+            output_schema: entry.value.schema().clone(),
+            equivalence_contract: entry.equivalence_contract.clone(),
+            equivalence_digest: entry.equivalence_digest,
+            origin: entry.origin,
+            dependencies: entry.dependencies.clone(),
+        }
+    }
 }

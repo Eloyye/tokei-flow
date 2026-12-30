@@ -379,6 +379,7 @@ impl NativeCoordinator {
         preview_capacity: usize,
         session_epoch: u64,
         manual_clock: bool,
+        catalog: Catalog,
     ) -> PyResult<Self> {
         let mut config = CoordinatorConfig::new()
             .max_concurrency(max_concurrency)
@@ -401,7 +402,7 @@ impl NativeCoordinator {
         } else {
             (Arc::new(SystemClock::new()), None)
         };
-        let coord = Coordinator::with_adapters(graph, Catalog::new(), config, executor, clock)
+        let coord = Coordinator::with_adapters(graph, catalog, config, executor, clock)
             .map_err(coordinator_error)?;
         Ok(Self {
             inner: coord,

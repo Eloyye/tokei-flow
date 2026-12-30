@@ -2,15 +2,15 @@
 
 [Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md) · [Verification strategy](verification/strategy.md)
 
-**The first usable MVP ends at M3.** M0–M3 form the initial development sequence. M4–M8 describe conditional capabilities. M0 has been accepted ([ADR 0001](decisions/0001-m0-engine.md)), **M1 and M2 are merged** ([M1 core design](milestones/M1-core.md) · [M1 findings](milestones/M1-findings.md) · [M2 Python guide](milestones/M2-python.md)), and **M3 is implemented** ([M3 interactive guide](milestones/M3-interactive.md) · [M3 findings](milestones/M3-findings.md)).
+**The first usable MVP ends at M3.** M0–M3 are merged. [M4 persistence](milestones/M4-persistence.md) is implemented as an opt-in capability. M5–M8 remain conditional on host evidence.
 
 | Milestone | Deliverable | Status | Prerequisite |
 |---|---|---|---|
 | M0 | Workload baseline and architecture decision | Accepted ([ADR 0001](decisions/0001-m0-engine.md)) | Representative fixtures and access to the pinned reference for host claims |
 | M1 | Standalone Rust evaluator | Merged ([M1 findings](milestones/M1-findings.md)) | M0 engine decision |
 | M2 | Python binding and developer workflow | Merged ([M2 Python guide](milestones/M2-python.md)) | M1 review approval and M0 packaging experiment |
-| M3 | Interactive manager and two-stage trial | Implemented ([M3 guide](milestones/M3-interactive.md) · [M3 findings](milestones/M3-findings.md)) | M2 conformance, opt-in host integration |
-| M4 | Durable, pluggable result storage | Conditional | Evidence of value across restarts |
+| M3 | Interactive manager and two-stage trial | Merged ([M3 guide](milestones/M3-interactive.md) · [M3 findings](milestones/M3-findings.md)) | M2 conformance, opt-in host integration |
+| M4 | Durable, pluggable result storage | Implemented ([M4 guide and findings](milestones/M4-persistence.md)) | Evidence of value across restarts |
 | M5 | Temporal coverage and worker-aware reuse | Conditional | Measured opportunity and trustworthy input contracts |
 | M6 | Advanced interactive scheduling | Conditional | Measured responsiveness or capacity problem |
 | M7 | External execution adapters | Conditional | Confirmed need, sole journal owner, recovery and approval contracts |
@@ -73,7 +73,7 @@ After M3, an experimental package is eligible for review. Before release, settle
 
 Add default and application-provided storage, persistent and combined cache policies, validated lineage, budgets, pinning, eviction, inspection and recovery. Test restarts, failed writes, corrupt bytes, missing objects and pinned dependencies. Keep remote obligations and edits outside disposable storage.
 
-**Continue** if retained results survive interruptions without false hits and the host adapter remains straightforward. **Defer** the default store if existing storage meets the need more simply.
+**Outcome.** The [M4 restart and recovery tests](milestones/M4-persistence.md#verification-and-adoption-decision) demonstrate validated reuse and safe misses with local and application-provided storage. Keep persistence opt-in pending production measurements.
 
 ## M5 · Video specialization
 

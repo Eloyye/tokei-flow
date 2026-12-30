@@ -304,6 +304,10 @@ impl ComputationError {
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum EvalError {
+    /// Failed to commit a requested durable invalidation.
+    #[error("could not invalidate persistent cache entries")]
+    StorageInvalidation,
+
     /// The requested node ID does not exist in the graph.
     #[error("unknown node '{node}'")]
     UnknownNode {

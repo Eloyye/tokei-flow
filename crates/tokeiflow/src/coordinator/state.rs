@@ -1831,6 +1831,38 @@ impl CoordinatorState {
         }
     }
 
+    // A current publication outlives cache eviction. Only use it for a
+    // read-only snapshot or to feed a dependent in the same generation.
+    fn published_value(
+        &self,
+        comp: &ComputationNode,
+        def: &ComputationDefinition,
+        key: ComputationKey,
+    ) -> Option<WalkNode> {
+        let rt = self.targets.get(&comp.id)?;
+        let current = rt.last_published.as_ref()?;
+        let binding = self.engine.binding(&comp.id)?;
+        if current.generation != rt.generation
+            || current.computation_key != Some(key)
+            || binding.computation_key != key
+            || binding.artifact_id != current.artifact_id
+        {
+            return None;
+        }
+        Some(WalkNode::Available(Box::new(WalkAvailable {
+            value: current.value.clone(),
+            artifact_id: current.artifact_id,
+            equivalence_digest: current.equivalence_digest,
+            equivalence_contract: def.equivalence().descriptor(),
+            reused: false,
+            reuse_source: None,
+            reconsidered: false,
+            pruned_edges: current.pruned_edges.clone(),
+            computation_key: Some(key),
+            attempt_id: current.attempt_id,
+        })))
+    }
+
     fn resolve_comp_walk_readonly(
         &self,
         comp: &ComputationNode,
@@ -1846,7 +1878,8 @@ impl CoordinatorState {
         }
 
         let key = compute_computation_key(comp, def, &summary.dependencies);
-        let slot = self.engine.catalog().get(&key);
+        let cached = self.engine.cached_slot(key, def.cache_policy());
+        let slot = cached.as_ref();
         let reuse_in = build_reuse_check_input(def, comp, key, &summary.dependencies, slot, false);
         match evaluate_cache_reuse(reuse_in) {
             ReuseCheckOutcome::BlockedByConflict => {
@@ -1879,24 +1912,10 @@ impl CoordinatorState {
                 }
             }
             ReuseCheckOutcome::Miss(_) => {
-                if def.cache_policy() == CachePolicy::Disabled
-                    && let Some(rt) = self.targets.get(&comp.id)
-                    && let Some(pub_cur) = &rt.last_published
-                    && pub_cur.generation == rt.generation
-                    && pub_cur.computation_key == Some(key)
+                if slot.is_none()
+                    && let Some(current) = self.published_value(comp, def, key)
                 {
-                    return WalkNode::Available(Box::new(WalkAvailable {
-                        value: pub_cur.value.clone(),
-                        artifact_id: pub_cur.artifact_id,
-                        equivalence_digest: pub_cur.equivalence_digest,
-                        equivalence_contract: def.equivalence().descriptor(),
-                        reused: false,
-                        reuse_source: None,
-                        reconsidered: false,
-                        pruned_edges: pub_cur.pruned_edges.clone(),
-                        computation_key: Some(key),
-                        attempt_id: pub_cur.attempt_id,
-                    }));
+                    return current;
                 }
             }
         }
@@ -2079,7 +2098,8 @@ impl CoordinatorState {
         }
 
         let key = compute_computation_key(comp, def, &summary.dependencies);
-        let slot = self.engine.catalog().get(&key).cloned();
+        let lookup = self.engine.lookup(key, def);
+        let slot = lookup.slot;
         let reuse_in = build_reuse_check_input(
             def,
             comp,
@@ -2097,14 +2117,14 @@ impl CoordinatorState {
             }
             ReuseCheckOutcome::Reuse => {
                 let Some(CatalogSlot::Validated(entry)) = slot else {
-                    return Ok(WalkNode::Blocked {
-                        reasons: Vec::new(),
-                    });
+                    unreachable!("reuse requires a validated slot");
                 };
+                self.engine.catalog_mut().reused(&entry, def.cache_policy());
                 return Ok(self.apply_reused_strict_entry(
                     comp,
                     key,
                     &entry,
+                    lookup.from_storage,
                     prior.as_ref(),
                     summary.dependencies,
                     summary.pruned_edges,
@@ -2112,6 +2132,14 @@ impl CoordinatorState {
                 ));
             }
             ReuseCheckOutcome::Miss(_) => {}
+        }
+
+        if !force_this
+            && requesting_target != &comp.id
+            && slot.is_none()
+            && let Some(current) = self.published_value(comp, def, key)
+        {
+            return Ok(current);
         }
 
         // Coalesce with an active compatible in-flight attempt!
@@ -2171,12 +2199,17 @@ impl CoordinatorState {
         comp: &ComputationNode,
         key: ComputationKey,
         entry: &CatalogEntry,
+        from_storage: bool,
         prior: Option<&NodeBinding>,
         dependencies: BTreeMap<PortName, DependencyEvidence>,
         pruned_edges: Vec<PrunedEdge>,
         actions: &mut Vec<OutboundAction>,
     ) -> WalkNode {
-        let source = determine_reuse_source(prior, entry, comp);
+        let source = if from_storage {
+            ReuseSource::Persistent
+        } else {
+            determine_reuse_source(prior, entry, comp)
+        };
         let output_changed = prior.is_none_or(|prev| {
             prev.equivalence_digest != entry.equivalence_digest
                 || prev.equivalence_contract != entry.equivalence_contract
@@ -3164,7 +3197,7 @@ impl CoordinatorState {
                 || att.supersession == SupersessionPolicy::CompleteForReuse);
         let decision = evaluate_retention_authority(RetentionCheckInput {
             output_valid: true,
-            cache_enabled: def.cache_policy() == CachePolicy::InMemory
+            cache_enabled: def.cache_policy() != CachePolicy::Disabled
                 || self.engine.catalog().get(&att.computation_key).is_some(),
             is_provisional: att.kind.is_provisional(),
             is_cancelled: att.authority.is_cancelled(),
@@ -3185,11 +3218,11 @@ impl CoordinatorState {
                     dependencies: att.dependencies.clone(),
                     origin: EvidenceOrigin::Computed,
                 };
-                match self
-                    .engine
-                    .catalog_mut()
-                    .record_recomputed(entry, att.kind.needs_repair())
-                {
+                match self.engine.catalog_mut().retain_result(
+                    entry,
+                    att.kind.needs_repair(),
+                    def.cache_policy(),
+                ) {
                     Ok(()) => None,
                     Err(conflict) => {
                         self.last_good.remove(&comp.id);

@@ -21,6 +21,8 @@ pub enum ReuseSource {
     /// Matched this node's immediately preceding binding (either inputs were unchanged
     /// or all upstream changes pruned).
     CurrentBinding,
+    /// Validated against durable storage during this lookup.
+    Persistent,
     /// Matched an earlier validated result originally computed by this same node
     /// (for example, after undo/redo).
     HistoricalCatalog,
@@ -63,6 +65,30 @@ pub enum MissReason {
     ForcedRecomputation,
     /// An entry existed, but one or more compatibility predicates failed.
     IncompatibleEvidence,
+    /// Durable storage could not supply verified evidence.
+    Storage(StorageIssue),
+}
+
+/// Structured storage diagnostics. No paths or user data are included.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StorageIssue {
+    /// No durable store is attached.
+    NotConfigured,
+    /// The planner cannot confirm a hit without consulting the adapter.
+    Unchecked,
+    /// The referenced object disappeared.
+    MissingObject,
+    /// A checksum, identity or equivalence check failed.
+    Corrupt,
+    /// The value has no supported lossless codec.
+    UnsupportedSchema,
+    /// The adapter could not read the payload.
+    ReadFailed,
+    /// Installation or index publication failed.
+    WriteFailed,
+    /// Reclaiming unreferenced objects failed.
+    CleanupFailed,
 }
 
 /// Structured reason explaining why a node is blocked from proceeding.

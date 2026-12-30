@@ -31,6 +31,7 @@ from ._native import (
     RequestCancelledError,
     RequestTimeoutError,
     ResultHandle,
+    Storage,
     TargetSnapshot,
     TemporaryFailure,
     TokeiFlowError,
@@ -58,6 +59,7 @@ __all__ = [
     "RequestHandle",
     "RequestTimeoutError",
     "ResultHandle",
+    "Storage",
     "Subscription",
     "TargetSnapshot",
     "TemporaryFailure",
@@ -75,6 +77,7 @@ failed = _native.State.failed
 
 _Function = TypeVar("_Function", bound=Callable[..., Any])
 _Version = tuple[int, int, int]
+_Cache = bool | Literal["disabled", "memory", "persistent", "combined"]
 _Force = Literal["none", "target", "subgraph"]
 _ReadMode = Literal["strict", "preview"]
 _TYPES = {
@@ -152,7 +155,7 @@ class GraphBuilder:
         output: type,
         optional: Mapping[str, type] | None = None,
         positional: tuple[str, ...] = (),
-        cache: bool = True,
+        cache: _Cache = True,
     ) -> _Function:
         """Pass ports and parameters by keyword, except for ports listed in positional."""
         if (
@@ -174,7 +177,7 @@ class GraphBuilder:
             {k: _schema(v) for k, v in inputs.items()},
             {k: _schema(v) for k, v in (optional or {}).items()},
             _schema(output),
-            cache,
+            ("memory" if cache else "disabled") if isinstance(cache, bool) else cache,
         )
         self._functions[kind] = callback
         return function
@@ -188,7 +191,7 @@ class GraphBuilder:
         output: type,
         optional: Mapping[str, type] | None = None,
         positional: tuple[str, ...] = (),
-        cache: bool = True,
+        cache: _Cache = True,
     ) -> Callable[[_Function], _Function]:
         """Decorator equivalent of register. The original function stays callable."""
 
@@ -220,10 +223,10 @@ class GraphBuilder:
         self._builder.add_node(name, kind, dict(bindings), dict(params or {}), selection, scope)
         return name
 
-    def build(self) -> Engine:
+    def build(self, *, storage: Storage | None = None, memory_budget: int | None = None) -> Engine:
         """Validate the complete graph for synchronous evaluation (M2)."""
         try:
-            native = self._builder.build()
+            native = self._builder.build(storage, memory_budget)
             return Engine(native, self._functions)
         finally:
             self._functions = {}
@@ -239,6 +242,8 @@ class GraphBuilder:
         preview_capacity: int = 256,
         session_epoch: int = 1,
         manual_clock: bool = False,
+        storage: Storage | None = None,
+        memory_budget: int | None = None,
     ) -> Coordinator:
         """Validate the graph and build an authoritative interactive Coordinator (M3)."""
         try:
@@ -253,6 +258,8 @@ class GraphBuilder:
                 preview_capacity,
                 session_epoch,
                 manual_clock,
+                storage,
+                memory_budget,
             )
             return Coordinator(native, holder)
         finally:
@@ -301,7 +308,7 @@ class Engine:
         return self._native.invalidate(node)
 
     def clear_catalog(self) -> None:
-        """Drop cached results. Existing result handles remain valid."""
+        """Drop resident results. Durable entries and existing result handles remain valid."""
         self._native.clear_catalog()
 
 

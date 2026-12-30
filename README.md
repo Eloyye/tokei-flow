@@ -2,7 +2,7 @@
 
 TokeiFlow is an embeddable, incremental and interactive computation engine in Rust with synchronous and `asyncio`-compatible Python bindings designed for interactive video analysis applications. When an operator edits inputs, TokeiFlow determines which derived results remain valid, recomputes only the necessary dependency closure on demand or via concurrent host workers, coalesces compatible requests, guards publication with session epochs and generations, serves opt-in provisional previews without contaminating strict exports, prunes propagation on equivalent intermediate outputs, recovers compatible historical results after undo, and explains every decision in structured form.
 
-**M3 interactive MVP implemented · RFC 0001 revision 0.2**
+**M4 opt-in persistence implemented · RFC 0001 revision 0.2**
 
 ## Python quick start
 
@@ -29,8 +29,9 @@ The standalone Rust core crate lives in [`crates/tokeiflow`](crates/tokeiflow/Ca
 - **Four-state optional inputs** (`InputState`): strictly distinguishes `Available`, `IntentionallyAbsent`, `Unavailable`, and `Failed` without collapsing unavailable or failed evidence into intentional absence.
 - **Side-effect-free planning & demand-driven evaluation** (`Engine::plan`, `Engine::evaluate`): immutable `&self` planning with deferred downstream decisions and zero algorithm execution; synchronous evaluation over reachable nodes only; change pruning; in-memory historical reuse; structured typed explanations (`Plan`, `EvaluationExplanation`, optional `serde` export).
 - **Authoritative interactive coordinator (M3)** (`Coordinator`, `ExecutionAdapter`, `RequestHandle`, `Subscription`, `PreviewCache`): concurrent host workers, reactive subscriptions, `std::future::Future` support, bounded work sharing/coalescing, cooperative cancellation and `CompleteForReuse` supersession, session-epoch + generation publication authority, separate bounded provisional preview cache with strict read isolation, bounded auto-retry and explicit retry coalescing, all five execution policies (`Immediate`, `OnDemand`, `Manual`, `LatestOnly`, `Debounced`), and non-mutating clean verification (`verify_clean`).
+- **[Durable result storage (M4)](docs/milestones/M4-persistence.md)** supports per-computation persistent and combined caching, an application adapter, a local file store, validated restart reuse, budgets, pins, leases, inspection and recovery. Enable the Rust `storage` feature or use the Python wheel. Memory caching remains the default.
 
-M3 completes the first usable MVP. Persistence (M4), temporal coverage (M5), and later capabilities (M6–M8) remain conditional on demonstrated host need.
+Temporal coverage (M5) and later capabilities (M6–M8) remain conditional on demonstrated host need.
 
 ## Rust quick start
 
@@ -49,6 +50,7 @@ cargo bench --locked --bench coordinator_benchmarks
 
 | To understand… | Read |
 |---|---|
+| Durable caching, the host adapter, recovery and restart evidence | [M4 persistence](docs/milestones/M4-persistence.md) |
 | M3 interactive coordinator, previews, Rust/Python async API, and two-stage trial | [M3 interactive guide](docs/milestones/M3-interactive.md) |
 | M3 verification, Kani proofs, coverage, mutations, benchmarks, and trial comparison | [M3 findings](docs/milestones/M3-findings.md) |
 | M2 synchronous Python API, offline CLI, and installation | [M2 Python integration](docs/milestones/M2-python.md) |

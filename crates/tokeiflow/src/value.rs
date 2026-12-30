@@ -94,6 +94,7 @@ impl fmt::Display for ValueSchema {
 /// structures cannot collide by concatenation ambiguity.
 pub struct CanonicalEncoder {
     hasher: blake3::Hasher,
+    bytes: u64,
 }
 
 impl fmt::Debug for CanonicalEncoder {
@@ -129,10 +130,12 @@ impl CanonicalEncoder {
     pub fn new(domain_context: &str) -> Self {
         Self {
             hasher: blake3::Hasher::new_derive_key(domain_context),
+            bytes: 0,
         }
     }
 
     fn write_raw(&mut self, bytes: &[u8]) {
+        self.bytes = self.bytes.saturating_add(bytes.len() as u64);
         self.hasher.update(bytes);
     }
 
@@ -623,6 +626,7 @@ pub struct ValueEnvelope {
     content_digest: ContentDigest,
     artifact_id: ArtifactId,
     inner: Arc<dyn ErasedFlowValue>,
+    pub(crate) encoded_bytes: u64,
 }
 
 impl ValueEnvelope {
@@ -644,6 +648,7 @@ impl ValueEnvelope {
         content_enc.write_u32(VALUE_ENCODING_VERSION);
         schema.encode_into(&mut content_enc);
         value.encode_canonical(&mut content_enc)?;
+        let encoded_bytes = content_enc.bytes;
         let content_digest = ContentDigest::from_digest(content_enc.finish());
 
         let mut artifact_enc = CanonicalEncoder::new(domains::ARTIFACT_ID);
@@ -657,6 +662,7 @@ impl ValueEnvelope {
             content_digest,
             artifact_id,
             inner: Arc::new(value),
+            encoded_bytes,
         })
     }
 
@@ -687,6 +693,7 @@ impl fmt::Debug for ValueEnvelope {
             .field("schema", &self.schema)
             .field("content_digest", &self.content_digest)
             .field("artifact_id", &self.artifact_id)
+            .field("encoded_bytes", &self.encoded_bytes)
             .field("value", &self.inner)
             .finish()
     }
