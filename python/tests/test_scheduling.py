@@ -3,6 +3,7 @@
 import tempfile
 import threading
 import time
+from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, TestCase
 
 import tokeiflow as tf
@@ -120,7 +121,7 @@ class SchedulingSyncTests(TestCase):
         policies = {"out": tf.NodePolicy(allow_speculative=True)}
 
         with tempfile.TemporaryDirectory() as tmp:
-            storage = tf.Storage(tmp, 1024 * 1024)
+            storage = tf.Storage(Path(tmp).resolve(), 1024 * 1024)
             with g.build_coordinator(
                 policies=policies, storage=storage, preview_capacity=8
             ) as coord:

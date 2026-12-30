@@ -676,7 +676,8 @@ fn m6_transient_and_speculative_never_write_persistent_storage() -> TestResult {
     use tokeiflow::Storage;
 
     let dir = tempfile::tempdir()?;
-    let storage = Storage::open(dir.path(), 1024 * 1024)?;
+    let root = dir.path().canonicalize()?;
+    let storage = Storage::open(&root, 1024 * 1024)?;
 
     let calls = Arc::new(AtomicUsize::new(0));
     let c = Arc::clone(&calls);
