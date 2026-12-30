@@ -86,6 +86,7 @@ mod retention;
 pub mod storage;
 #[cfg(feature = "storage")]
 pub use storage::{Storage, StorageAdapter, StorageInspection, StorageLease};
+pub mod temporal;
 pub mod value;
 
 pub use catalog::{
