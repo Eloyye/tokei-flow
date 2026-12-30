@@ -1,6 +1,7 @@
 //! Synchronous and interactive Python adapter. All decisions, identities and cache state belong to the core.
 mod coordinator;
 mod storage;
+mod temporal;
 mod value;
 use storage::{Storage, catalog};
 
@@ -657,6 +658,8 @@ fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(report_progress, m)?)?;
     m.add_class::<Builder>()?;
     m.add_class::<Storage>()?;
+    m.add_class::<temporal::TemporalIndex>()?;
+    m.add_class::<temporal::TemporalPlan>()?;
     m.add_class::<storage::Lease>()?;
     m.add_class::<State>()?;
     m.add_class::<ResultHandle>()?;

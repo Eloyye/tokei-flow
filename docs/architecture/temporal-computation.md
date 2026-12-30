@@ -2,7 +2,7 @@
 
 [Return to RFC 0001](../rfcs/0001-tokeiflow.md) · [Acceptance cases A01–A05](../verification/strategy.md#acceptance-matrix)
 
-**Deferred to M5.** These examples preserve the useful frame-planning cases from revision 0.1. They are synthetic contracts. Real adapters start with exact compatible segments.
+**[Implemented in M5](../milestones/M5-temporal.md).** The examples below are synthetic contracts shared by the Rust and Python suites. Real adapters start with exact compatible segments.
 
 ## Sampling policy
 
@@ -11,7 +11,7 @@ Use absolute presentation frame numbers and inclusive bounds. Count both endpoin
 - **Segment-relative.** Begin at the requested start, advance by the stride and add the end when needed. For distance d = end − start and stride s, the count is floor(d / s) + 1 plus one when d has a remainder.
 - **Globally aligned.** Select in-range points from a fixed grid for that timeline and add both endpoints. Record the alignment origin and stride. The examples use origin 0. A grid point inside a short range still counts.
 
-**Proposed arithmetic.** Use checked unsigned 32-bit frame indices and wider arithmetic for counts and offsets. Reject reversed ranges, zero stride, unverified clip alignment and oversized requests before materializing samples. A clip offset locates data within a verified source. It does not establish source identity.
+**Arithmetic.** Use checked unsigned 32-bit frame indices and wider arithmetic for counts and offsets. Reject reversed ranges, zero stride, unverified clip alignment and oversized requests before materializing samples. A clip offset locates data within a verified source. It does not establish source identity.
 
 ## Worked examples
 

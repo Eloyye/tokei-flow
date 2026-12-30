@@ -2,7 +2,7 @@
 
 [Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md) · [Verification strategy](verification/strategy.md)
 
-**The first usable MVP ends at M3.** M0–M3 are merged. [M4 persistence](milestones/M4-persistence.md) is implemented as an opt-in capability. M5–M8 remain conditional on host evidence.
+**The first usable MVP ends at M3.** M0–M4 are merged. [M5 temporal planning](milestones/M5-temporal.md) is available to opt-in adapters. Production partial inference and M6–M8 remain conditional on host evidence.
 
 | Milestone | Deliverable | Status | Prerequisite |
 |---|---|---|---|
@@ -11,7 +11,7 @@
 | M2 | Python binding and developer workflow | Merged ([M2 Python guide](milestones/M2-python.md)) | M1 review approval and M0 packaging experiment |
 | M3 | Interactive manager and two-stage trial | Merged ([M3 guide](milestones/M3-interactive.md) · [M3 findings](milestones/M3-findings.md)) | M2 conformance, opt-in host integration |
 | M4 | Durable, pluggable result storage | Implemented ([M4 guide and findings](milestones/M4-persistence.md)) | Evidence of value across restarts |
-| M5 | Temporal coverage and worker-aware reuse | Conditional | Measured opportunity and trustworthy input contracts |
+| M5 | Temporal coverage and worker-aware reuse | Implemented, synthetic profiles only ([M5 guide](milestones/M5-temporal.md)) | Measured opportunity and trustworthy input contracts |
 | M6 | Advanced interactive scheduling | Conditional | Measured responsiveness or capacity problem |
 | M7 | External execution adapters | Conditional | Confirmed need, sole journal owner, recovery and approval contracts |
 | M8 | Inspection, snapshots and wider adoption | Conditional | Demonstrated use and maintenance capacity for each addition |
@@ -80,6 +80,8 @@ Add default and application-provided storage, persistent and combined cache poli
 Implement the [temporal contract](architecture/temporal-computation.md) using fixtures first. Compare sampling policies, contextual dependencies, valid assembly and the real work required by each worker. Validate each real algorithm separately.
 
 **Enable** only profiles with clean-output parity and demonstrated benefit. **Keep exact reuse** for unsupported workers or inconclusive trials. A synthetic demonstration cannot authorize a production model change.
+
+**Outcome.** The [M5 replay and benchmark](milestones/M5-temporal.md#verification-and-adoption) exercise planning and assembly in isolation. Keep production profiles on complete, exact segments pending individual parity and cost trials.
 
 ## M6 · Interactive optimization
 

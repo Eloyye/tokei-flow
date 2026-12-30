@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "original": {
+    "profile": {"version": 1, "model": "synthetic-v1", "preprocessing": "rgb-v1", "method": "detect-v1", "schema": "boxes-v1"},
+    "timeline": {"workspace": "match", "video": "source-a", "alignment": "pts-v1", "view": "north"},
+    "clip": {"offset": 100, "verified": true},
+    "sampling": {"start": 100, "end": 120, "stride": 4, "origin": null},
+    "context": "Independent"
+  },
+  "prior": [100, 104, 108, 112, 116, 120],
+  "edits": [
+    {"start": 100, "end": 111, "origin": null, "required": [100, 104, 108, 111], "missing": [111]},
+    {"start": 112, "end": 120, "origin": null, "required": [112, 116, 120], "missing": []},
+    {"start": 100, "end": 109, "origin": null, "required": [100, 104, 108, 109], "missing": [109]},
+    {"start": 110, "end": 120, "origin": null, "required": [110, 114, 118, 120], "missing": [110, 114, 118]},
+    {"start": 101, "end": 120, "origin": null, "required": [101, 105, 109, 113, 117, 120], "missing": [101, 105, 109, 113, 117]},
+    {"start": 101, "end": 120, "origin": 0, "required": [101, 104, 108, 112, 116, 120], "missing": [101]}
+  ]
+}
