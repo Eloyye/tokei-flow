@@ -2,13 +2,13 @@
 
 [Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md) · [Verification strategy](verification/strategy.md)
 
-**The first usable MVP ends at M3.** M0–M3 form the initial development sequence. M4–M8 describe conditional capabilities. M0 has been accepted ([ADR 0001](decisions/0001-m0-engine.md)), and **M1 is implemented and awaiting review** ([M1 core design](milestones/M1-core.md) · [M1 findings](milestones/M1-findings.md)). M2 has not begun.
+**The first usable MVP ends at M3.** M0–M3 form the initial development sequence. M4–M8 describe conditional capabilities. M0 has been accepted ([ADR 0001](decisions/0001-m0-engine.md)), and **M1 is merged** ([M1 core design](milestones/M1-core.md) · [M1 findings](milestones/M1-findings.md)). [M2 is implemented](milestones/M2-python.md) with macOS arm64 verification pending.
 
 | Milestone | Deliverable | Status | Prerequisite |
 |---|---|---|---|
 | M0 | Workload baseline and architecture decision | Accepted ([ADR 0001](decisions/0001-m0-engine.md)) | Representative fixtures and access to the pinned reference for host claims |
-| M1 | Standalone Rust evaluator | Implemented — awaiting review ([M1 findings](milestones/M1-findings.md)) | M0 engine decision |
-| M2 | Python binding and developer workflow | Not started | M1 review approval and M0 packaging experiment |
+| M1 | Standalone Rust evaluator | Merged ([M1 findings](milestones/M1-findings.md)) | M0 engine decision |
+| M2 | Python binding and developer workflow | [Implemented, macOS check pending](milestones/M2-python.md) | M1 review approval and M0 packaging experiment |
 | M3 | Interactive manager and two-stage trial | Not started | M2 conformance, opt-in host integration |
 | M4 | Durable, pluggable result storage | Conditional | Evidence of value across restarts |
 | M5 | Temporal coverage and worker-aware reuse | Conditional | Measured opportunity and trustworthy input contracts |
@@ -45,6 +45,8 @@ Also test a changed input whose derived value is identical. Verify the downstrea
 ## M2 · Python integration
 
 Deliver isolated installation, typed registration of existing functions, decorator convenience, result handles, inline outputs and external references, exception translation, basic offline graph inspection and a standalone example. Validate both initial platforms. Keep native and Python tests on the same behavioral fixtures.
+
+**Implementation.** The [Python adapter](../crates/tokeiflow-python/), [standalone example](../python/examples/basic_incremental.py) and [inspector](../crates/tokeiflow-inspect/) use the M1 Rust evaluator and its structural metadata. The [M2 guide](milestones/M2-python.md) tracks conformance evidence and open platform checks.
 
 **Continue** when a developer can register an unchanged algorithm without writing invalidation code and both interfaces produce equivalent answers and reasons. **Reconsider** the binding if normal requests need large data copies, unsafe object lifetimes or changes to algorithm internals.
 

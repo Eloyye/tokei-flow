@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/tokeiflow"]
+members = ["crates/tokeiflow", "crates/tokeiflow-inspect", "crates/tokeiflow-python"]
+default-members = ["crates/tokeiflow"]
 exclude = ["experiments/m0", "experiments/m0/binding"]
 
 [workspace.package]
