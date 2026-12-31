@@ -1662,6 +1662,20 @@ mod file_journal {
     }
 
     #[test]
+    fn journal_rejects_an_inode_shared_outside_the_directory() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let coord = Coordinator::new(graph("project", 1)?)?;
+        submit(&open(&root, &Sim::new())?, &coord)?;
+        let alias = root.join("alias");
+        fs::hard_link(root.join(".tokeiflow-journal/journal"), &alias)?;
+        assert!(FileJournal::open(&root).is_err());
+        fs::remove_file(alias)?;
+        assert_eq!(FileJournal::open(&root)?.load()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn journal_paths_cannot_be_redirected() -> TestResult {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
