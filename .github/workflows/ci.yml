@@ -23,6 +23,9 @@ jobs:
   check:
     name: Format, lint, build, test, and docs (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    env:
+      # Keep debug assertions, but skip generating and linking debug symbols in CI.
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -38,13 +41,16 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - name: Verify standalone core without binding features
-        run: cargo test --locked -p tokeiflow --no-default-features
+      - name: Check formatting
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
 
       - name: Check Python formatting, lint and public types
         if: runner.os == 'Linux'
@@ -54,35 +60,35 @@ jobs:
           ruff check python
           mypy --strict python/tokeiflow
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      - name: Verify standalone core without binding features
+        run: cargo test --locked -p tokeiflow --no-default-features
 
-      - name: Build (default features)
-        run: cargo build --locked --workspace
+      - name: Run standalone examples with the same core build
+        run: |
+          cargo run --locked --no-default-features --example basic_incremental
+          cargo run --locked --no-default-features --example video_pipeline
+          cargo run --locked --no-default-features --example interactive_trial
+
+      # The Python binding enables storage (and serde) across the workspace.
+      # Repeat the checks if default and all features ever resolve differently.
+      - name: Check default features when distinct from all features
+        run: |
+          defaults=$(cargo tree --locked --workspace --format '{p} {f}')
+          all=$(cargo tree --locked --workspace --all-features --format '{p} {f}')
+          if [[ "$defaults" != "$all" ]]; then
+            cargo build --locked --workspace
+            cargo clippy --locked --workspace --all-targets -- -D warnings
+            cargo test --locked --workspace
+          fi
 
       - name: Build (all features)
         run: cargo build --locked --workspace --all-features
 
-      - name: Clippy (default features)
-        run: cargo clippy --locked --workspace --all-targets -- -D warnings
-
       - name: Clippy (all features)
         run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-      - name: Run unit, integration, property, differential, and doc tests (default features)
-        run: cargo test --locked --workspace
-
       - name: Run all tests (all features)
         run: cargo test --locked --workspace --all-features
-
-      - name: Run standalone examples
-        run: |
-          cargo run --locked --example basic_incremental
-          cargo run --locked --example video_pipeline
-          cargo run --locked --example interactive_trial
-
-      - name: Verify benchmarks compile cleanly
-        run: cargo bench --locked --workspace --no-run
 
       - name: Verify rustdoc builds cleanly
         env:
@@ -90,27 +96,47 @@ jobs:
         run: cargo doc --locked --workspace --no-deps --all-features
 
   wheel:
-    name: Clean wheel and conformance (${{ matrix.os }}, Python ${{ matrix.python }})
+    name: Clean wheels and conformance (${{ matrix.os }}, Python 3.10 and 3.15)
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        python: ["3.10", "3.15"]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-python@v6
         with:
-          python-version: ${{ matrix.python }}
-      - name: Confirm initial platform
+          python-version: "3.15"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Both builds share Cargo's release dependencies, core and inspector.
+      # Each interpreter still gets its own native extension and clean venv.
+      - name: Install wheel tools
+        id: tools
+        run: python -m pip install maturin==1.17.3 uv==0.13.9
+
+      - name: Test installed wheel on Python 3.15
         run: |
           python -c 'import platform as p; assert (p.system(), p.machine()) in [("Linux", "x86_64"), ("Darwin", "arm64")]'
-      - uses: Swatinem/rust-cache@v2
-      - name: Build wheel and run installed tests, example and both CLIs
-        run: |
-          python -m pip install maturin==1.17.3
           python python/check_wheel.py
+
+      - name: Test installed wheel on Python 3.10
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: |
+          uv python install --no-bin 3.10
+          python310=$(uv python find --managed-python 3.10)
+          "$python310" -c 'import platform as p; assert (p.system(), p.machine()) in [("Linux", "x86_64"), ("Darwin", "arm64")]'
+          "$python310" python/check_wheel.py
+
+      # Link the actual benchmark targets against the optimized wheel build.
+      - name: Verify optimized benchmarks compile cleanly
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: cargo bench --locked --workspace --bench '*' --no-run
 
   extended-verification:
     name: Extended proptest, Kani proofs, and informational coverage
@@ -127,11 +153,8 @@ jobs:
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
-
-      - name: Extended differential property testing (1,024 cases)
-        env:
-          PROPTEST_CASES: "1024"
-        run: cargo test --locked --test proptest_differential --all-features
+        with:
+          key: instrumented
 
       - name: Check dependency tree (informational)
         run: cargo tree --locked --duplicates || true
@@ -140,23 +163,33 @@ jobs:
         run: |
           cargo install --locked kani-verifier
           cargo kani setup
-          cargo kani --tests -p tokeiflow
+          cargo kani --tests -p tokeiflow --output-format=terse --jobs
+
+      # Keep instrumented dependencies in the cached target directory. Both
+      # test invocations use the same binaries, with extra cases only here.
+      - name: Extended differential property testing (1,024 cases)
+        env:
+          PROPTEST_CASES: "1024"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          RUSTFLAGS: "-C instrument-coverage"
+          LLVM_PROFILE_FILE: ${{ runner.temp }}/differential-%p-%m.profraw
+        run: cargo test --locked --test proptest_differential --all-features
 
       - name: Generate informational coverage report (Q72-C, non-blocking)
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+          RUSTFLAGS: "-C instrument-coverage"
         run: |
           LLVM_BIN="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | awk '/host:/ {print $2}')/bin"
-          mkdir -p /tmp/tokeiflow-cov
-          mapfile -t BINS < <(
-            RUSTFLAGS="-C instrument-coverage" LLVM_PROFILE_FILE="/tmp/tokeiflow-cov/build-%p-%m.profraw" \
-              cargo test --locked --all-features --no-run --message-format=json --target-dir /tmp/tokeiflow-cov/target \
-              | jq -r 'select(.profile.test == true and .executable != null) | .executable'
-          )
-          rm -f /tmp/tokeiflow-cov/build-*.profraw
-          RUSTFLAGS="-C instrument-coverage" LLVM_PROFILE_FILE="/tmp/tokeiflow-cov/tf-%p-%m.profraw" \
-            cargo test --locked --all-features --target-dir /tmp/tokeiflow-cov/target
-          "$LLVM_BIN/llvm-profdata" merge -sparse /tmp/tokeiflow-cov/*.profraw -o /tmp/tokeiflow-cov/merged.profdata
+          cov="$RUNNER_TEMP/tokeiflow-cov"
+          mkdir -p "$cov"
+          LLVM_PROFILE_FILE="$cov/build-%p-%m.profraw" \
+            cargo test --locked --all-features --no-run --message-format=json > "$cov/build.json"
+          mapfile -t BINS < <(jq -r 'select(.profile.test == true and .executable != null) | .executable' "$cov/build.json")
+          LLVM_PROFILE_FILE="$cov/tf-%p-%m.profraw" cargo test --locked --all-features
+          "$LLVM_BIN/llvm-profdata" merge -sparse "$cov"/tf-*.profraw -o "$cov/merged.profdata"
           ARGS=("${BINS[0]}")
           for b in "${BINS[@]:1}"; do ARGS+=(-object "$b"); done
-          "$LLVM_BIN/llvm-cov" report --instr-profile=/tmp/tokeiflow-cov/merged.profdata "${ARGS[@]}" \
+          "$LLVM_BIN/llvm-cov" report --instr-profile="$cov/merged.profdata" "${ARGS[@]}" \
             --ignore-filename-regex='(/\.cargo/|/opt/|/rustc/|/tests/|/examples/|/benches/)' \
             --show-region-summary=false --show-branch-summary=false
