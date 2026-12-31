@@ -64,6 +64,8 @@ struct Issued {
     /// First submission sequence that did not exist when the proposal was made.
     sequence: u64,
     used: bool,
+    /// True while a thread is consulting host authority and committing this proposal.
+    in_flight: bool,
 }
 
 struct State {
@@ -74,6 +76,8 @@ struct State {
     next_sequence: u64,
     /// Submissions some call is currently discussing with a provider.
     busy: BTreeSet<SubmissionId>,
+    /// Work keys currently reserved by an in-flight `dispatch` while host authority runs.
+    dispatching_work: BTreeSet<(WorkspaceId, ComputationKey)>,
 }
 
 struct Inner {
@@ -101,6 +105,28 @@ impl fmt::Debug for ExternalCoordinator {
             .field("proposals", &state.proposals.len())
             .field("ledger", &state.ledger)
             .finish_non_exhaustive()
+    }
+}
+
+/// Exclusive reservation held while `dispatch` consults host authority and commits obligations.
+/// Dropping it—including on denial, journal failure, or panic—releases the proposal and work keys.
+struct DispatchGuard<'a> {
+    owner: &'a ExternalCoordinator,
+    proposal_id: ProposalId,
+    work: Vec<(WorkspaceId, ComputationKey)>,
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.owner.lock();
+        for issued in state.proposals.values_mut() {
+            if issued.proposal.proposal_id == self.proposal_id {
+                issued.in_flight = false;
+            }
+        }
+        for key in &self.work {
+            state.dispatching_work.remove(key);
+        }
     }
 }
 
@@ -271,6 +297,7 @@ impl ExternalCoordinator {
                     next_issue: 0,
                     next_sequence,
                     busy: BTreeSet::new(),
+                    dispatching_work: BTreeSet::new(),
                 }),
             }),
         })
@@ -391,6 +418,7 @@ impl ExternalCoordinator {
         state.prune_proposals(now);
         if let Some(existing) = state.proposals.values().find(|issued| {
             !issued.used
+                && !issued.in_flight
                 && issued.sequence == sequence
                 && issued.proposal.same_facts(&proposal)
                 && issued.proposal.expires_at <= proposal.expires_at
@@ -407,6 +435,7 @@ impl ExternalCoordinator {
                 proposal: proposal.clone(),
                 sequence,
                 used: false,
+                in_flight: false,
             },
         );
         while state.proposals.len() > MAX_PROPOSALS {
@@ -468,16 +497,37 @@ impl ExternalCoordinator {
                 .ok_or_else(|| ExternalError::UnknownBackend {
                     backend: proposal.backend.clone(),
                 })?;
-        // Ask the host only about dispatches that could still proceed.
+        // Ask the host only about dispatches that could still proceed, and reserve the proposal
+        // and its work keys while host authority runs so concurrent dispatches cannot invoke
+        // `authority.permit` twice for the same approval or work.
         let backend_current = offers(backend.as_ref(), &proposal)?;
-        self.lock().authorize(
-            &self.inner,
-            coordinator,
-            &proposal,
-            approval,
-            backend_current,
-            Ok(()),
-        )?;
+        let dispatch_guard = {
+            let mut state = self.lock();
+            state.authorize(
+                &self.inner,
+                coordinator,
+                &proposal,
+                approval,
+                backend_current,
+                None,
+            )?;
+            for issued in state.proposals.values_mut() {
+                if issued.proposal.proposal_id == proposal.proposal_id {
+                    issued.in_flight = true;
+                }
+            }
+            let work_keys: Vec<_> = proposal
+                .items
+                .iter()
+                .map(|item| (item.target.workspace.clone(), item.computation_key))
+                .collect();
+            state.dispatching_work.extend(work_keys.iter().cloned());
+            DispatchGuard {
+                owner: self,
+                proposal_id: proposal.proposal_id,
+                work: work_keys,
+            }
+        };
         let permit = self.inner.authority.permit(&proposal, approval);
         // The host may have asked a person. Terms can change in the meantime.
         let backend_current = offers(backend.as_ref(), &proposal)?;
@@ -491,7 +541,7 @@ impl ExternalCoordinator {
                 &proposal,
                 approval,
                 backend_current,
-                permit,
+                Some(permit),
             )?;
             let work = state.commit_obligations(&self.inner.nonce, &proposal, approval, work)?;
             let submissions = work.iter().map(|(id, _)| *id).collect();
@@ -503,6 +553,7 @@ impl ExternalCoordinator {
                 work,
             )
         };
+        drop(dispatch_guard);
 
         let mut report = ExternalReport::default();
         for (submission, work) in work {
@@ -894,8 +945,9 @@ impl State {
         proposal: &ExternalProposal,
         approval: &Approval,
         backend_current: bool,
-        permit: Result<(), String>,
+        permit: Option<Result<(), String>>,
     ) -> Result<Vec<crate::coordinator::ExternalCandidate>, ExternalError> {
+        let owns_reservation = permit.is_some();
         let issued = self
             .proposals
             .values()
@@ -909,7 +961,12 @@ impl State {
                 .collect::<Vec<_>>()
         };
         let earlier: Vec<_> = proposal.items.iter().flat_map(covering).collect();
-        let active_obligation = earlier.iter().any(|(phase, _)| phase.is_open());
+        let reserved_work = !owns_reservation
+            && proposal.items.iter().any(|item| {
+                self.dispatching_work
+                    .contains(&(item.target.workspace.clone(), item.computation_key))
+            });
+        let active_obligation = reserved_work || earlier.iter().any(|(phase, _)| phase.is_open());
         // A submission made after the review means the host approved an outdated situation.
         let overtaken = issued.is_none_or(|issued| {
             earlier
@@ -932,12 +989,13 @@ impl State {
         }
 
         let now = inner.clock.now();
-        let host_permits = permit.is_ok();
+        let host_permits = permit.as_ref().is_none_or(Result::is_ok);
         let decision = evaluate_dispatch_authorization(DispatchAuthInput {
             proposal_known: issued.is_some(),
             scope_matches: approval.workspace == proposal.target.workspace
                 && approval.backend == proposal.backend,
-            unused: issued.is_some_and(|issued| !issued.used),
+            unused: issued
+                .is_some_and(|issued| !issued.used && (owns_reservation || !issued.in_flight)),
             proposal_unexpired: now < proposal.expires_at,
             approval_unexpired: now < approval.expires_at,
             has_work: !proposal.items.is_empty(),
@@ -949,7 +1007,7 @@ impl State {
         if decision == DispatchAuthDecision::Authorize {
             Ok(work)
         } else {
-            Err(denied(decision, permit.err()))
+            Err(denied(decision, permit.and_then(Result::err)))
         }
     }
 
