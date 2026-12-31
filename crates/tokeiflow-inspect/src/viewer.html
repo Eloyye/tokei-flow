@@ -1,0 +1,528 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Nothing may be loaded or sent. The page works from its own bytes. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>TokeiFlow graph</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --surface: #ffffff; --raised: #ffffff; --page: #f6f6f6; --line: #d9d9d9; --edge: #a8a8a8;
+  --ink: #191919; --muted: #666666; --accent: #257de0;
+  --good: #0aac23; --warning: #fbb315; --serious: #f18a59; --critical: #dc3c3d;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --surface: #191919; --raised: #242424; --page: #101010; --line: #3a3a3a; --edge: #666666;
+    --ink: #efefef; --muted: #9c9c9c; --accent: #338ced;
+  }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body {
+  display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) 340px;
+  background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, sans-serif;
+}
+button, input { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+header {
+  grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px 20px; align-items: center;
+  padding: 10px 16px; background: var(--surface); border-bottom: 1px solid var(--line);
+}
+h1 { font-size: 15px; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 15px; margin: 0; overflow-wrap: anywhere; }
+h3 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 14px 0 4px; }
+.muted { color: var(--muted); }
+#legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-left: auto; font-size: 12px; }
+#legend span { display: inline-flex; align-items: center; gap: 5px; }
+#legend svg { width: 26px; height: 8px; }
+#canvas {
+  position: relative; overflow: hidden; touch-action: none; cursor: grab;
+  background: var(--page); user-select: none;
+}
+#canvas.dragging { cursor: grabbing; }
+#world { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+#edges { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; }
+#edges path, #legend path { fill: none; stroke: var(--edge); stroke-width: 1.5; }
+#edges path.up, #edges path.down, #legend path.up, #legend path.down {
+  stroke: var(--accent); stroke-width: 2.5;
+}
+#edges path.down, #legend path.down { stroke-dasharray: 6 4; }
+.node {
+  position: absolute; width: 210px; text-align: left; padding: 7px 10px; overflow: hidden;
+  background: var(--raised); border: 1px solid var(--line); border-radius: 6px;
+  display: flex; flex-direction: column; justify-content: center; line-height: 1.35;
+}
+.node.input { border-radius: 26px; padding-left: 20px; padding-right: 20px; }
+.node > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.node b { font-weight: 600; }
+.node small { color: var(--muted); font-size: 11.5px; }
+.node.selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent); }
+.node.related { border-color: var(--accent); }
+.dim .node:not(.related, .selected) > *, .dim #edges path:not(.up, .down),
+.searching:not(.dim) .node:not(.match) > * { opacity: .28; }
+.bar { position: absolute; left: 0; bottom: 0; height: 4px; background: var(--accent); }
+.icon {
+  display: inline-block; width: 1.25em; font-weight: 700; text-align: center; font-size: 12px;
+}
+.good { color: var(--good); } .warning { color: var(--warning); }
+.serious { color: var(--serious); } .critical { color: var(--critical); }
+#zoom { position: absolute; left: 12px; bottom: 12px; display: flex; gap: 6px; }
+#zoom button {
+  min-width: 34px; height: 34px; background: var(--raised); border: 1px solid var(--line);
+  border-radius: 6px;
+}
+aside {
+  display: flex; flex-direction: column; min-height: 0; background: var(--surface);
+  border-left: 1px solid var(--line);
+}
+#find { padding: 12px 16px; border-bottom: 1px solid var(--line); }
+#find input {
+  width: 100%; padding: 7px 10px; background: var(--raised); border: 1px solid var(--line);
+  border-radius: 6px;
+}
+#found { font-size: 12px; margin-top: 6px; }
+#scroll { overflow-y: auto; min-height: 0; padding: 12px 16px; }
+#detail:not(:empty) { padding-bottom: 14px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+#detail header { padding: 0; border: 0; background: none; justify-content: space-between; flex-wrap: nowrap; align-items: start; }
+#detail ul, #list { list-style: none; margin: 0; padding: 0; }
+.link {
+  background: none; border: 0; padding: 3px 0; text-align: left; color: var(--accent);
+  overflow-wrap: anywhere;
+}
+#list .link { width: 100%; color: var(--ink); padding: 5px 0; }
+#list small { color: var(--muted); display: block; }
+dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 12px; margin: 0; }
+dt { color: var(--muted); }
+dd { margin: 0; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+code { font-size: 11.5px; }
+[hidden] { display: none !important; }
+@media (max-width: 760px) {
+  body { grid-template: auto minmax(0, 1fr) minmax(0, 1fr) / minmax(0, 1fr); }
+  aside { border-left: 0; border-top: 1px solid var(--line); }
+  #legend { margin-left: 0; }
+}
+</style>
+</head>
+<body>
+<header>
+  <h1 id="title">Graph</h1>
+  <span id="counts" class="muted"></span>
+  <div id="legend" aria-label="Legend"></div>
+</header>
+<main id="canvas" aria-label="Dependency graph. Data flows from left to right.">
+  <div id="world"><svg id="edges" aria-hidden="true"></svg></div>
+  <div id="zoom">
+    <button type="button" id="out" aria-label="Zoom out">&minus;</button>
+    <button type="button" id="in" aria-label="Zoom in">+</button>
+    <button type="button" id="fit">Fit</button>
+  </div>
+</main>
+<aside aria-label="Nodes">
+  <div id="find">
+    <input type="search" id="search" placeholder="Search nodes and computations" aria-label="Search nodes and computations">
+    <div id="found" class="muted" role="status"></div>
+  </div>
+  <div id="scroll">
+    <section id="detail" aria-live="polite"></section>
+    <ul id="list"></ul>
+  </div>
+</aside>
+<script id="data" type="application/json">__TOKEIFLOW_DATA__</script>
+<script>
+"use strict";
+// Text from the document reaches the page through textContent only.
+const $ = id => document.getElementById(id);
+const el = (tag, className, ...children) => {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  node.append(...children.filter(child => child !== null && child !== undefined));
+  return node;
+};
+const svg = (tag, attributes) => {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  return node;
+};
+
+const data = JSON.parse($("data").textContent);
+const graph = data.graph ?? data.snapshot.graph;
+const records = new Map(Object.entries(data.snapshot?.nodes ?? {}));
+const profiles = new Map((data.profile?.nodes ?? []).map(entry => [entry.node, entry]));
+const definitions = new Map(graph.definitions.map(entry => [entry.kind, entry]));
+const slowest = Math.max(1, ...[...profiles.values()].map(entry => entry.run_total_ns));
+
+const version = v => `${v.major}.${v.minor}.${v.patch}`;
+const schema = s => `${s.name}@${version(s.version)}`;
+const runs = p => p.completed + p.failed + p.cancelled;
+const plural = (count, word) => `${count} ${word}${count === 1 ? "" : "s"}`;
+const duration = ns => {
+  for (const [size, unit] of [[1e9, "s"], [1e6, "ms"], [1e3, "\u00b5s"]]) {
+    if (ns >= size) return `${(ns / size).toFixed(1)} ${unit}`;
+  }
+  return `${ns} ns`;
+};
+
+// Every status has its own icon and word. Color only repeats them.
+const STATUS = {
+  Current: ["\u2713", "good", "current"],
+  Stale: ["\u21bb", "warning", "stale"],
+  Missing: ["\u25cb", "muted", "no result"],
+  Available: ["\u2713", "good", "available"],
+  IntentionallyAbsent: ["\u2013", "muted", "absent"],
+  Unavailable: ["\u25b3", "serious", "unavailable"],
+  Failed: ["\u2715", "critical", "failed"],
+};
+const statusOf = record => {
+  if (!record) return null;
+  if (record.Input) return record.Input.state;
+  const result = record.Computation.result;
+  return typeof result === "string" ? result : Object.keys(result)[0];
+};
+const statusLabel = status => {
+  const [icon, color, word] = STATUS[status];
+  const mark = el("span", `icon ${color}`, icon);
+  mark.setAttribute("aria-hidden", "true");
+  return el("span", "", mark, ` ${word}`);
+};
+
+// ---- Layout: columns by dependency depth, rows ordered to keep edges short ----
+const WIDTH = 210, HEIGHT = profiles.size ? 66 : 52, COLUMN = 300, GAP = 22;
+const nodes = graph.nodes.map(summary => ({
+  id: summary.id, summary, up: [], down: [], column: 0,
+  // Layout state. `y` is the center, `left` and `right` are the neighbors one column away.
+  y: 0, size: HEIGHT + GAP, left: [], right: [],
+  computation: summary.role.Computation ?? null,
+  record: records.get(summary.id), profile: profiles.get(summary.id),
+}));
+const byId = new Map(nodes.map(node => [node.id, node]));
+const edges = graph.edges.map(edge => {
+  const link = { from: byId.get(edge.from), to: byId.get(edge.to), port: edge.port, route: [] };
+  link.from.down.push(link);
+  link.to.up.push(link);
+  return link;
+});
+// Nodes arrive in topological order.
+for (const node of nodes) {
+  node.column = Math.max(0, ...node.up.map(edge => edge.from.column + 1));
+}
+for (const node of nodes) {
+  // Draw an input next to its first reader, not in one tall first column.
+  if (!node.up.length && node.down.length) {
+    node.column = Math.min(...node.down.map(edge => edge.to.column)) - 1;
+  }
+}
+const columns = [];
+for (const node of nodes) (columns[node.column] ??= []).push(node);
+const join = (a, b) => { a.right.push(b); b.left.push(a); };
+const reach = node => Math.max(node.column + 1, ...node.down.map(edge => edge.to.column));
+// Edges that skip columns share one waypoint per column, so they run between nodes and not
+// under them. Huge graphs go without, because the waypoints would outnumber the nodes.
+const routed = nodes.reduce((sum, node) => sum + reach(node) - node.column - 1, 0) <= 5000;
+for (const node of nodes) {
+  const lane = [node];
+  for (let column = node.column + 1; routed && column < reach(node); column += 1) {
+    const waypoint = { column, y: 0, size: 14, left: [], right: [] };
+    columns[column].push(waypoint);
+    join(lane.at(-1), waypoint);
+    lane.push(waypoint);
+  }
+  for (const edge of node.down) {
+    edge.route = [...lane.slice(0, edge.to.column - node.column), edge.to];
+    join(edge.route.at(-2), edge.to);
+  }
+}
+const mean = values => values.reduce((sum, value) => sum + value, 0) / values.length;
+const settle = (column, side) => {
+  const wanted = new Map(column.map(item =>
+    [item, item[side].length ? mean(item[side].map(near => near.y)) : item.y]));
+  column.sort((a, b) => wanted.get(a) - wanted.get(b));
+  // Keep the order, then move the column so that it stays centered on what it wanted.
+  let last = null;
+  for (const item of column) {
+    const least = last ? last.y + (last.size + item.size) / 2 : -Infinity;
+    item.y = Math.max(least, wanted.get(item));
+    last = item;
+  }
+  const shift = mean(column.map(item => wanted.get(item) - item.y));
+  for (const item of column) item.y += shift;
+};
+for (const column of columns) column.forEach((item, index) => { item.y = index * (HEIGHT + GAP); });
+for (let pass = 0; pass < 8; pass += 1) {
+  for (const column of columns) settle(column, "left");
+  for (const column of [...columns].reverse()) settle(column, "right");
+}
+const items = columns.flat();
+const least = items.reduce((found, item) => Math.min(found, item.y - item.size / 2), Infinity);
+for (const item of items) item.y -= least;
+for (const node of nodes) node.x = node.column * COLUMN;
+const extent = {
+  width: Math.max(1, columns.length) * COLUMN - (COLUMN - WIDTH),
+  height: items.reduce((most, item) => Math.max(most, item.y + item.size / 2), 0),
+};
+
+// ---- Drawing ----
+const summaryLine = node => node.computation
+  ? `${node.computation.kind}@${version(node.computation.version)}`
+  : `input, ${node.summary.role.Input.schema.name}`;
+for (const edge of edges) {
+  let from = edge.from, line = `M${from.x + WIDTH} ${from.y}`;
+  for (const to of edge.route.slice(1)) {
+    const start = from.column * COLUMN + WIDTH, end = to.column * COLUMN;
+    const bend = (end - start) / 2;
+    line += `H${start}C${start + bend} ${from.y} ${end - bend} ${to.y} ${end} ${to.y}`;
+    from = to;
+  }
+  edge.path = svg("path", { d: line });
+  $("edges").append(edge.path);
+}
+for (const node of nodes) {
+  const status = statusOf(node.record);
+  const box = el("button", node.computation ? "node" : "node input",
+    el("b", "", node.id), el("small", "", summaryLine(node)));
+  box.type = "button";
+  if (status) box.children[1].prepend(statusLabel(status), " \u00b7 ");
+  if (node.profile) {
+    const p = node.profile;
+    box.append(el("small", "", `${plural(runs(p), "run")}, ${duration(p.run_total_ns)}, reused ${p.reused}`));
+    const bar = el("span", "bar");
+    bar.style.width = `${100 * p.run_total_ns / slowest}%`;
+    box.append(bar);
+  }
+  box.title = node.id;
+  box.style.left = `${node.x}px`;
+  box.style.top = `${node.y - HEIGHT / 2}px`;
+  box.style.height = `${HEIGHT}px`;
+  box.addEventListener("click", () => { if (!dragged) select(node); });
+  box.addEventListener("focus", () => { if (box.matches(":focus-visible")) reveal(node); });
+  node.box = box;
+  $("world").append(box);
+}
+
+// ---- Pan and zoom ----
+const view = { x: 0, y: 0, scale: 1 };
+const canvas = $("canvas");
+const place = () => {
+  $("world").style.transform = `translate(${view.x}px, ${view.y}px) scale(${view.scale})`;
+};
+const fit = () => {
+  const margin = 40, bottom = 40;
+  const { clientWidth: width, clientHeight: height } = canvas;
+  view.scale = Math.min(1.25, (width - 2 * margin) / extent.width,
+    (height - 2 * margin - bottom) / extent.height);
+  view.scale = Math.max(0.02, view.scale);
+  view.x = (width - extent.width * view.scale) / 2;
+  view.y = (height - bottom - extent.height * view.scale) / 2;
+  place();
+};
+const zoom = (factor, x = canvas.clientWidth / 2, y = canvas.clientHeight / 2) => {
+  const scale = Math.min(3, Math.max(0.02, view.scale * factor));
+  view.x = x - (x - view.x) * scale / view.scale;
+  view.y = y - (y - view.y) * scale / view.scale;
+  view.scale = scale;
+  place();
+};
+const reveal = node => {
+  view.scale = Math.max(view.scale, 0.7);
+  const x = view.x + node.x * view.scale, y = view.y + (node.y - HEIGHT / 2) * view.scale;
+  const { clientWidth: width, clientHeight: height } = canvas;
+  if (x < 0 || y < 0 || x + WIDTH * view.scale > width || y + HEIGHT * view.scale > height) {
+    view.x = width / 2 - (node.x + WIDTH / 2) * view.scale;
+    view.y = height / 2 - node.y * view.scale;
+  }
+  place();
+};
+let drag = null, dragged = false;
+canvas.addEventListener("pointerdown", event => {
+  dragged = false;
+  if (event.button === 0 && !event.target.closest("#zoom")) {
+    drag = { x: event.clientX - view.x, y: event.clientY - view.y, startX: event.clientX, startY: event.clientY };
+  }
+});
+addEventListener("pointermove", event => {
+  if (!drag) return;
+  // A small tremor while clicking is still a click.
+  dragged ||= Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) > 4;
+  if (!dragged) return;
+  canvas.classList.add("dragging");
+  view.x = event.clientX - drag.x;
+  view.y = event.clientY - drag.y;
+  place();
+});
+for (const name of ["pointerup", "pointercancel"]) {
+  addEventListener(name, () => { drag = null; canvas.classList.remove("dragging"); });
+}
+canvas.addEventListener("wheel", event => {
+  event.preventDefault();
+  const bounds = canvas.getBoundingClientRect();
+  zoom(Math.exp(-event.deltaY * (event.deltaMode ? 0.05 : 0.0015)),
+    event.clientX - bounds.left, event.clientY - bounds.top);
+}, { passive: false });
+// Focus makes the browser scroll the clipped canvas. Panning is done by reveal() instead.
+canvas.addEventListener("scroll", () => canvas.scrollTo(0, 0));
+canvas.addEventListener("click", event => {
+  if (!dragged && !event.target.closest("button")) select(null);
+});
+$("in").addEventListener("click", () => zoom(1.3));
+$("out").addEventListener("click", () => zoom(1 / 1.3));
+$("fit").addEventListener("click", fit);
+
+// ---- Selection ----
+const closure = (start, links, end) => {
+  const seen = new Set([start]), used = new Set(), pending = [start];
+  while (pending.length) {
+    for (const edge of pending.pop()[links]) {
+      used.add(edge);
+      if (!seen.has(edge[end])) { seen.add(edge[end]); pending.push(edge[end]); }
+    }
+  }
+  seen.delete(start);
+  return { seen, used };
+};
+const facts = rows => {
+  const list = el("dl");
+  for (const [name, value] of rows) {
+    if (value !== null && value !== undefined) list.append(el("dt", "", name), el("dd", "", value));
+  }
+  return list;
+};
+const jump = (node, label = node.id) => {
+  const button = el("button", "link", label);
+  button.type = "button";
+  button.addEventListener("click", () => { select(node); reveal(node); });
+  return button;
+};
+const code = text => text ? el("code", "", text) : null;
+const links = (title, list, end) => list.length ? [
+  el("h3", "", title),
+  el("ul", "", ...list.map(edge => el("li", "", jump(edge[end]),
+    el("span", "muted", end === "from" ? ` as ${edge.port}` : ` reads it as ${edge.port}`)))),
+] : [];
+
+let selected = null;
+const select = node => {
+  selected = node;
+  const up = node ? closure(node, "up", "from") : null;
+  const down = node ? closure(node, "down", "to") : null;
+  $("world").classList.toggle("dim", Boolean(node));
+  for (const other of nodes) {
+    other.box.classList.toggle("selected", other === node);
+    other.box.classList.toggle("related", Boolean(node) && (up.seen.has(other) || down.seen.has(other)));
+    other.box.setAttribute("aria-pressed", String(other === node));
+  }
+  for (const edge of edges) {
+    edge.path.setAttribute("class", !node ? "" : up.used.has(edge) ? "up" : down.used.has(edge) ? "down" : "");
+  }
+  $("detail").replaceChildren(...(node ? describe(node, up.seen.size, down.seen.size) : []));
+  $("scroll").scrollTop = 0;
+};
+const describe = (node, upstream, downstream) => {
+  const { summary, computation, record, profile } = node;
+  const definition = computation && definitions.get(computation.kind);
+  const result = record?.Computation?.result?.Current;
+  const parameters = Object.entries(record?.Computation?.parameters ?? {});
+  const scope = computation?.scope.Keyed;
+  const status = statusOf(record);
+  const close = el("button", "link", "Clear");
+  close.type = "button";
+  close.addEventListener("click", () => select(null));
+  return [
+    el("header", "", el("h2", "", node.id), close),
+    facts([
+      ["Status", status && statusLabel(status)],
+      ["Computation", computation && summaryLine(node)],
+      ["Input", computation ? null : schema(summary.role.Input.schema)],
+      ["Output", computation && schema(computation.output_schema)],
+      ["Workspace", summary.workspace],
+      ["Selection", summary.selection],
+      ["Scope", computation && (scope ? `${scope.domain}: ${scope.key}` : "global")],
+      ["Caching", definition?.cache_policy],
+      ["Equality", definition && (definition.equivalence.is_exact ? "exact"
+        : `${definition.equivalence.contract_id}@${version(definition.equivalence.version)}`)],
+      ["Runs on", definition?.external_profile],
+      ["Traces to", `${plural(upstream, "node")} upstream, ${downstream} downstream`],
+    ]),
+    ...links("Depends on", node.up, "from"),
+    ...links("Used by", node.down, "to"),
+    ...(computation?.parameter_keys.length && !parameters.length ? [
+      el("h3", "", "Parameters"), el("div", "", computation.parameter_keys.join(", ")),
+    ] : []),
+    ...(parameters.length ? [
+      el("h3", "", "Parameter identities"),
+      facts(parameters.map(([key, digest]) => [key, code(digest)])),
+    ] : []),
+    ...(profile ? [el("h3", "", "Profile"), facts([
+      ["Runs", `${runs(profile)} (${profile.failed} failed, ${profile.cancelled} cancelled)`],
+      ["Of these", `${plural(profile.previews, "preview")}, ${profile.speculative} speculative`],
+      ["Reused", String(profile.reused)],
+      ["Run time", `${duration(profile.run_total_ns)} total, ${duration(profile.run_max_ns)} longest`],
+      ["Queued", `${duration(profile.queued_total_ns)} total, ${duration(profile.queued_max_ns)} longest`],
+    ])] : []),
+    ...(result || record?.Input?.artifact_id ? [el("h3", "", "Identities"), facts([
+      ["Key", code(result?.computation_key)],
+      ["Value", code(result?.artifact_id ?? record.Input.artifact_id)],
+      ["Equality", code(result?.equivalence_digest)],
+    ])] : []),
+  ];
+};
+
+// ---- Search and list ----
+const rows = nodes.map(node => {
+  const button = jump(node, "");
+  const status = statusOf(node.record);
+  button.append(node.id, el("small", "", status && statusLabel(status), status ? " \u00b7 " : "", summaryLine(node)));
+  const row = el("li", "", button);
+  $("list").append(row);
+  return { node, row, text: `${node.id}\n${node.computation?.kind ?? ""}`.toLowerCase() };
+});
+const search = () => {
+  const words = $("search").value.toLowerCase().split(/\s+/).filter(Boolean);
+  let count = 0;
+  for (const { node, row, text } of rows) {
+    const match = words.every(word => text.includes(word));
+    count += match;
+    row.hidden = !match;
+    node.box.classList.toggle("match", match);
+  }
+  $("world").classList.toggle("searching", words.length > 0);
+  $("found").textContent = words.length ? `${count} of ${plural(nodes.length, "node")}` : plural(nodes.length, "node");
+};
+$("search").addEventListener("input", search);
+$("search").addEventListener("keydown", event => {
+  if (event.key !== "Enter") return;
+  const first = rows.find(({ row }) => !row.hidden);
+  if (first) { select(first.node); reveal(first.node); }
+});
+addEventListener("keydown", event => {
+  if (event.key === "Escape") select(null);
+  if (event.key === "/" && document.activeElement !== $("search")) {
+    event.preventDefault();
+    $("search").focus();
+  }
+});
+
+// ---- Header ----
+if (data.snapshot) {
+  $("title").textContent = data.snapshot.name;
+  document.title = `${data.snapshot.name} - TokeiFlow snapshot`;
+}
+$("counts").textContent = `${plural(nodes.length, "node")}, ${plural(edges.length, "edge")}`
+  + (data.profile ? `, profiled for ${duration(data.profile.elapsed_ns)}` : "");
+for (const status of Object.keys(STATUS)) {
+  if (nodes.some(node => statusOf(node.record) === status)) $("legend").append(statusLabel(status));
+}
+for (const [kind, label] of [["up", "upstream of selection"], ["down", "downstream"]]) {
+  const line = svg("svg", { "aria-hidden": "true" });
+  line.append(svg("path", { d: "M0 4H26", class: kind }));
+  $("legend").append(el("span", "", line, label));
+}
+if (profiles.size) $("legend").append(el("span", "", "bar: share of the longest total run time"));
+search();
+fit();
+addEventListener("resize", place);
+</script>
+</body>
+</html>

@@ -2,7 +2,7 @@
 
 [Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md) · [Verification strategy](verification/strategy.md)
 
-**The first usable MVP ends at M3.** M0–M5 are merged. [M6 advanced interactive scheduling](milestones/M6-scheduling.md) is implemented with opt-in pools, priorities, transient preview scopes, and bounded speculative prefetch. [M7 authorized external execution](milestones/M7-external.md) is implemented against simulated providers only. Production partial inference, live external trials and M8 remain conditional on host evidence.
+**The first usable MVP ends at M3.** M0–M5 are merged. [M6 advanced interactive scheduling](milestones/M6-scheduling.md) is implemented with opt-in pools, priorities, transient preview scopes, and bounded speculative prefetch. [M7 authorized external execution](milestones/M7-external.md) is implemented against simulated providers only. [M8 developer tooling](milestones/M8-tooling.md) adds snapshots, comparison, profiling and a graph viewer. Production partial inference, live external trials, stable releases and further platforms remain conditional on host evidence.
 
 | Milestone | Deliverable | Status | Prerequisite |
 |---|---|---|---|
@@ -14,7 +14,7 @@
 | M5 | Temporal coverage and worker-aware reuse | Implemented, synthetic profiles only ([M5 guide](milestones/M5-temporal.md)) | Measured opportunity and trustworthy input contracts |
 | M6 | Advanced interactive scheduling | Implemented, opt-in ([M6 guide and findings](milestones/M6-scheduling.md)) | Measured responsiveness or capacity problem |
 | M7 | External execution adapters | Implemented, simulated providers only ([M7 guide and findings](milestones/M7-external.md)) | Confirmed need, sole journal owner, recovery and approval contracts |
-| M8 | Inspection, snapshots and wider adoption | Conditional | Demonstrated use and maintenance capacity for each addition |
+| M8 | Inspection, snapshots and wider adoption | Tooling implemented, releases and platforms deferred ([M8 guide and findings](milestones/M8-tooling.md)) | Demonstrated use and maintenance capacity for each addition |
 
 At each review, record the evidence, remaining risks and a decision to continue, revise, defer or stop. A failing correctness case blocks the affected path. Keep a conservative fallback while investigating.
 
@@ -104,3 +104,5 @@ Integrate host executors behind immutable approval-bound plans. Exercise multipl
 Evaluate interactive graph visualization, named snapshots, comparisons, profiling, stable releases and additional platforms or bindings individually. Explain whether a snapshot preserves provenance, actual artifacts or all prerequisites for replay.
 
 **Adopt** features with a demonstrated developer workflow and a maintenance owner. **Defer** unsupported compatibility promises, full experiment tracking and tooling that merely duplicates adequate host capabilities.
+
+**Outcome.** Named snapshots, comparison, profiling and an offline graph viewer are implemented in Rust, Python and the command line. A snapshot preserves provenance only. It explains a difference and cannot restore or replay a result. The [M8 guide](milestones/M8-tooling.md) records the evidence and [what would unblock each deferred item](milestones/M8-tooling.md#deferred), including stable releases, more platforms and more bindings.

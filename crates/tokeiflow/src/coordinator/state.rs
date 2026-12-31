@@ -42,6 +42,7 @@ use crate::policy::{
     Priority, ReadMode, SupersessionPolicy,
 };
 use crate::preview::{PreviewCache, PreviewEntry};
+use crate::profile::{AttemptTiming, RunEnd};
 use crate::value::{
     EquivalenceContract, EquivalenceContractDescriptor, ValueEnvelope, ValueSchema,
 };
@@ -211,6 +212,8 @@ pub(super) struct ActiveAttempt {
     pub(super) dependent_targets: BTreeSet<NodeId>,
     pub(super) prior_binding: Option<NodeBinding>,
     pub(super) origin: EvidenceOrigin,
+    /// Set only for attempts admitted while profiling is on (M8).
+    pub(super) timing: Option<AttemptTiming>,
 }
 
 pub(super) struct QueuedJob {
@@ -2524,6 +2527,11 @@ impl CoordinatorState {
             });
         }
         if should_emit {
+            // A request steps the whole graph again after each upstream result, so count the
+            // first reuse of a generation only.
+            if let Some(profiler) = self.engine.profiler_mut() {
+                profiler.record_reuse(comp);
+            }
             self.emit_to_subscribers(
                 &comp.id,
                 node_gen,
@@ -2790,6 +2798,7 @@ impl CoordinatorState {
                 dependent_targets: dep_targets,
                 prior_binding,
                 origin: EvidenceOrigin::Computed,
+                timing: self.engine.admit_timing(),
             },
         );
         self.in_flight_by_key
@@ -3250,6 +3259,7 @@ impl CoordinatorState {
         let Some(att) = self.attempts.remove(&attempt_id) else {
             return;
         };
+        self.record_run(&att, &outcome);
 
         if att.lifecycle == AttemptLifecycle::Running {
             if let Some(pool) = self.pools.get_mut(&att.pool) {
@@ -3335,6 +3345,31 @@ impl CoordinatorState {
         if !self.defer_pool_pump && !self.shutdown {
             self.pump_pool_queue(&att.pool, actions);
             self.pump_all_pools(actions);
+        }
+    }
+
+    fn record_run(&mut self, att: &ActiveAttempt, outcome: &ExecutionOutcome) {
+        let Some(timing) = att.timing else {
+            return;
+        };
+        let Some(GraphNode::Computation(comp)) = self.engine.graph().node(&att.node_id).cloned()
+        else {
+            return;
+        };
+        let end = match outcome {
+            _ if att.authority.is_cancelled() => RunEnd::Cancelled,
+            ExecutionOutcome::Completed(_) => RunEnd::Completed,
+            ExecutionOutcome::Failed(_) => RunEnd::Failed,
+            ExecutionOutcome::Cancelled => RunEnd::Cancelled,
+        };
+        if let Some(profiler) = self.engine.profiler_mut() {
+            profiler.record_run(
+                &comp,
+                timing,
+                end,
+                att.kind.is_provisional(),
+                att.is_speculative,
+            );
         }
     }
 

@@ -11,7 +11,9 @@
 | Node | One instance of a computation for a particular selection. |
 | Port | A named, typed input. An edge connects another result to that port. |
 | Dependency graph | A directed acyclic description of which inputs each computation consumes. |
-| Snapshot | An immutable view of requested inputs and choices. A named snapshot is a later feature for retaining and comparing selected configurations. |
+| Snapshot | An immutable view of requested inputs and choices. |
+| Provenance snapshot | A named record of the identities of a graph's inputs, parameters and results at one moment. It can be compared with another one. It holds no values and cannot restore a result. |
+| Profiling report | Local counts and timings of each computation's runs and reuse. Unrelated to an execution profile or a temporal profile. |
 | Plan | An explanation of hits, missing work, blocked work and decisions waiting for evidence. Inspecting a plan launches nothing. |
 | Demand | An active request or subscription for a result. Policies determine when work can start. |
 | Subscription | One consumer's continuing interest in a target. Several consumers may share one attempt. |

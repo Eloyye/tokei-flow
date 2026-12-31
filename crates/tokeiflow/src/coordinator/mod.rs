@@ -22,7 +22,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::computation::{Invocation, PortKind, ResolvedPortValue};
 use crate::decision::{RetryCheckInput, RetryDecision, evaluate_retry_eligibility};
 use crate::engine::{TargetProvenance, computation_error_to_failure, conflict_block_reasons};
-use crate::error::{CoordinatorError, EvalError};
+use crate::error::{CoordinatorError, EvalError, IdentityError};
 use crate::executor::{ExecutionAdapter, ThreadPoolExecutor};
 use crate::explain::{EvalOptions, ForceMode, Plan};
 use crate::graph::{DependencyGraph, GraphInspection, GraphNode, PortBinding, TypedNodeRef};
@@ -33,6 +33,8 @@ use crate::id::{
 use crate::input::{FailureInfo, InputSnapshot, InputState, InputStateKind, UnavailabilityReason};
 use crate::policy::{CoordinatorConfig, ExecutionPolicy, Priority, ReadMode};
 use crate::preview::PreviewCacheInspection;
+use crate::profile::ProfileReport;
+use crate::snapshot::ProvenanceSnapshot;
 use crate::value::{FlowValue, ValueEnvelope};
 
 use state::{
@@ -970,6 +972,58 @@ impl Coordinator {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .engine
             .inspect_provenance(node)
+    }
+
+    /// Record the identity of every input, parameter and current result under `name`.
+    ///
+    /// Covers committed state only. Previews, transient overrides and running attempts are left
+    /// out. See [`crate::Engine::capture_snapshot`].
+    pub fn capture_snapshot(
+        &self,
+        name: impl Into<String>,
+    ) -> Result<ProvenanceSnapshot, IdentityError> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .engine
+            .capture_snapshot(name)
+    }
+
+    /// Start counting and timing computations, discarding any earlier counts.
+    ///
+    /// Uses the coordinator's own [`Clock`]. Attempts already admitted are not counted.
+    pub fn start_profiling(&self) {
+        let mut st = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for attempt in st.attempts.values_mut() {
+            attempt.timing = None;
+        }
+        st.engine
+            .start_profiling_with_clock(Arc::clone(&self.inner.clock));
+    }
+
+    /// Activity since profiling started, or `None` when profiling is off.
+    pub fn profile(&self) -> Option<ProfileReport> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .engine
+            .profile()
+    }
+
+    /// Stop profiling and return the final report, or `None` when profiling was off.
+    pub fn stop_profiling(&self) -> Option<ProfileReport> {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .engine
+            .stop_profiling()
     }
 
     /// Structured inspection snapshot of the M6 pool scheduler, fairness, transient scopes,

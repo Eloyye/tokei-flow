@@ -55,6 +55,7 @@ The A01–A15 identifiers preserve traceability to revision 0.1. Milestones now 
 | A15 | M3, M7 | Fifty concurrent compatible requests start one attempt. One cancellation leaves other consumers active. Final cancellation prevents publication. An explicit retry starts at most one new attempt. |
 | A16 | M2–M3 | Rust and Python agree on behavior. Exceptions, detached subscribers, dropped handles and async cancellation leave no orphaned work or invalid references. |
 | A17 | M3, M6 | Rapid edits, manual policies, temporary overrides and prefetch respect priority, demand and authorization. Discarding a transient edit leaves committed inputs intact. |
+| A18 | M8 | A snapshot calls a result current only if a clean run agrees. A comparison names a cause for every new computation key. Profile counts match the calls that happened. Exports hold no values and the viewer makes no requests. |
 
 ## Verification by risk
 

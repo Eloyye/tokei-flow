@@ -81,6 +81,45 @@ fn shared_incremental_v1() -> TestResult<()> {
     Ok(())
 }
 
+#[test]
+fn shared_tooling_v1() -> TestResult<()> {
+    let fixture: Value = serde_json::from_str(include_str!("../../../fixtures/tooling-v1.json"))?;
+    assert_eq!(fixture["version"], 1);
+    let mut engine = make_engine()?;
+    engine.start_profiling();
+    let mut before: Option<tokeiflow::ProvenanceSnapshot> = None;
+    for step in fixture["steps"].as_array().ok_or("missing steps")? {
+        engine.set_input("A", step["a"].as_i64().ok_or("missing input")?)?;
+        let b = match step["b"].as_i64() {
+            Some(value) => InputState::available(value)?,
+            None => InputState::IntentionallyAbsent,
+        };
+        engine.set_input_state("B", b)?;
+        if step["request"] == true {
+            engine.evaluate("D")?;
+        }
+        let after = engine.capture_snapshot(step["name"].as_str().ok_or("missing name")?)?;
+        if let Some(before) = &before {
+            let mut changes = serde_json::Map::new();
+            for entry in before.compare(&after).nodes {
+                if entry.outcome != tokeiflow::NodeOutcome::Unchanged {
+                    let change = to_value((entry.outcome, entry.causes))?;
+                    changes.insert(entry.node.to_string(), change);
+                }
+            }
+            assert_eq!(step["changes"], Value::Object(changes), "{}", step["name"]);
+        }
+        before = Some(after);
+    }
+    let last = before.ok_or("missing steps")?;
+    assert_eq!(fixture["last_records"], to_value(&last.nodes)?);
+    for entry in engine.stop_profiling().ok_or("profiling is on")?.nodes {
+        assert_eq!(fixture["completed"][entry.node.as_str()], entry.completed);
+        assert_eq!(fixture["reused"][entry.node.as_str()], entry.reused);
+    }
+    Ok(())
+}
+
 fn build_interactive_v1_coordinator(
     workspace: &str,
 ) -> TestResult<(

@@ -21,7 +21,8 @@ use serde::Serialize;
 use tokeiflow::{
     CachePolicy, ComputationBuilder, ComputationDefinition, ComputationError, DependencyGraph,
     Engine, EvalError, EvalOptions, EvaluationReport, ExecutionContext, GraphBuilder, GraphNode,
-    Invocation, NodeBuilder, Parameters, PortKind, Scope, SemanticVersion, ValueEnvelope,
+    Invocation, NodeBuilder, Parameters, PortKind, ProfileReport, Scope, SemanticVersion,
+    ValueEnvelope,
 };
 use value::{ExternalRef, State, envelope, schema, to_python};
 
@@ -657,6 +658,27 @@ impl NativeEngine {
         tokeiflow_inspect::export(self.inner.inspect_graph()).map_err(PyValueError::new_err)
     }
 
+    fn export_snapshot(&self, name: String) -> PyResult<String> {
+        let snapshot = self.inner.capture_snapshot(name).map_err(identity_error)?;
+        tokeiflow_inspect::export_snapshot(snapshot).map_err(PyValueError::new_err)
+    }
+
+    fn start_profiling(&mut self) {
+        self.inner.start_profiling();
+    }
+
+    fn profile(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        metadata(py, &self.inner.profile())
+    }
+
+    fn export_profile(&self) -> PyResult<String> {
+        export_profile(self.inner.profile())
+    }
+
+    fn stop_profiling(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        metadata(py, &self.inner.stop_profiling())
+    }
+
     fn inspect_catalog(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         metadata(py, &self.inner.inspect_catalog())
     }
@@ -706,6 +728,17 @@ impl ResultHandle {
     }
 }
 
+pub(crate) fn export_profile(profile: Option<ProfileReport>) -> PyResult<String> {
+    let profile = profile.ok_or_else(|| PyValueError::new_err("profiling is off"))?;
+    tokeiflow_inspect::export_profile(profile).map_err(PyValueError::new_err)
+}
+
+#[pyfunction]
+fn compare_snapshots(py: Python<'_>, before: String, after: String) -> PyResult<String> {
+    py.detach(move || tokeiflow_inspect::compare(before.as_bytes(), after.as_bytes(), true))
+        .map_err(PyValueError::new_err)
+}
+
 #[pyfunction]
 fn cli(py: Python<'_>, args: Vec<String>) -> PyResult<String> {
     py.detach(move || tokeiflow_inspect::run(args))
@@ -715,6 +748,7 @@ fn cli(py: Python<'_>, args: Vec<String>) -> PyResult<String> {
 #[pymodule(name = "_native")]
 fn native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(cli, m)?)?;
+    m.add_function(wrap_pyfunction!(compare_snapshots, m)?)?;
     m.add_function(wrap_pyfunction!(is_cancelled, m)?)?;
     m.add_function(wrap_pyfunction!(report_progress, m)?)?;
     m.add_class::<Builder>()?;

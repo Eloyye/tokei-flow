@@ -116,7 +116,7 @@ python -I python/examples/basic_incremental.py --export | cargo run --locked -q 
 
 Both commands use the same [Rust inspector](../../crates/tokeiflow-inspect/src/lib.rs). Pass a file name in place of `-` for an existing export. Python's `engine.export_graph()` and Rust's `tokeiflow_inspect::export(engine.inspect_graph())` produce a version 1 JSON document containing structural metadata only. Names, selections, scopes and parameter keys are visible. Input, parameter and result values are omitted.
 
-The reader caps input at 1 MiB and checks version, identifiers, counts, definitions, required bindings, schemas, workspace and topological order before filtering. `--target` selects a dependency closure and `--json` emits another inspectable document. Invalid input or usage exits with code 2. The CLI never runs a callback, imports an application or writes to the input file. Plans and explanations require the live engine because exports omit values and cache state.
+The reader caps a graph export at 1 MiB and checks version, identifiers, counts, definitions, required bindings, schemas, workspace and topological order before filtering. `--target` selects a dependency closure and `--json` emits another inspectable document. Invalid input or usage exits with code 2. The CLI never runs a callback, imports an application or writes to the input file. Plans and explanations require the live engine because exports omit values and cache state. The [M8 guide](M8-tooling.md) covers snapshots, profiles, comparison and the HTML viewer.
 
 ## Verification evidence
 

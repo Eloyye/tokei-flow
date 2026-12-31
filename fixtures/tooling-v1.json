@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "graph": "C = abs(A), D = C + (B if present else 0)",
+  "steps": [
+    {"name":"first", "a":5, "b":"absent", "request":true},
+    {"name":"negated", "a":-5, "b":"absent", "request":true, "changes":{
+      "A": [{"InputChanged":{"before":"Available", "after":"Available"}}, []],
+      "C": ["SameResult", [{"Input":{"port":"x", "upstream":"A"}}]]
+    }},
+    {"name":"edited", "a":-5, "b":3, "request":false, "changes":{
+      "B": [{"InputChanged":{"before":"IntentionallyAbsent", "after":"Available"}}, []],
+      "D": [{"Unresolved":{"before":"Current", "after":"Stale"}}, [{"Input":{"port":"y", "upstream":"B"}}]]
+    }},
+    {"name":"evaluated", "a":-5, "b":3, "request":true, "changes":{
+      "D": [{"Unresolved":{"before":"Stale", "after":"Current"}}, []]
+    }},
+    {"name":"larger", "a":7, "b":3, "request":true, "changes":{
+      "A": [{"InputChanged":{"before":"Available", "after":"Available"}}, []],
+      "C": ["ResultChanged", [{"Input":{"port":"x", "upstream":"A"}}]],
+      "D": ["ResultChanged", [{"Input":{"port":"x", "upstream":"C"}}]]
+    }},
+    {"name":"undone", "a":5, "b":"absent", "request":true, "changes":{
+      "A": [{"InputChanged":{"before":"Available", "after":"Available"}}, []],
+      "B": [{"InputChanged":{"before":"Available", "after":"IntentionallyAbsent"}}, []],
+      "C": ["ResultChanged", [{"Input":{"port":"x", "upstream":"A"}}]],
+      "D": ["ResultChanged", [{"Input":{"port":"x", "upstream":"C"}}, {"Input":{"port":"y", "upstream":"B"}}]]
+    }}
+  ],
+  "completed": {"C":3, "D":3},
+  "reused": {"C":1, "D":2},
+  "last_records": {
+    "A": {"Input":{"state":"Available", "artifact_id":"9d5a47c60def6c5ceb53af8abc36a10ea94ef57ba58d5ed10b48cd8018e1859d"}},
+    "B": {"Input":{"state":"IntentionallyAbsent", "artifact_id":null}},
+    "C": {"Computation":{"parameters":{}, "result":{"Current":{
+      "computation_key":"46f77a52c0a58c8a5a1239a8dca1a370450107f46df378b8a0dbdb1aa9388015",
+      "artifact_id":"9d5a47c60def6c5ceb53af8abc36a10ea94ef57ba58d5ed10b48cd8018e1859d",
+      "equivalence_digest":"fd926e6d687ec8a3c756c10ed6ba36d08a081beca2e07a4f14d1d1ebe67615f2"
+    }}}},
+    "D": {"Computation":{"parameters":{}, "result":{"Current":{
+      "computation_key":"308aafc9b312600cfc6f3cbe976635c1c0bba30a10b29946ddd91576bebb360f",
+      "artifact_id":"9d5a47c60def6c5ceb53af8abc36a10ea94ef57ba58d5ed10b48cd8018e1859d",
+      "equivalence_digest":"fd926e6d687ec8a3c756c10ed6ba36d08a081beca2e07a4f14d1d1ebe67615f2"
+    }}}}
+  }
+}

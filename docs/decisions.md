@@ -51,7 +51,7 @@ The IDs refer to the 84 interview questions. The draft also used Q numbers for p
 | Q22 | Required | Let developers choose computation granularity and parameterize targets. |
 | Q23 | Required | Preserve global dependencies until narrower recomputation is proven safe. |
 | Q24 | Required | Distinguish intentional absence, pending, failure, availability and permitted preview evidence. |
-| Q25 | Required | Provide structured inspection and export. Defer interactive graph visualization. |
+| Q25 | Required | Provide structured inspection and export. M8 adds an offline interactive graph viewer. |
 
 ## 5 · Identity and persistence
 
@@ -62,7 +62,7 @@ The IDs refer to the 84 interview questions. The draft also used Q numbers for p
 | Q28 | Required | M4 provides a Rust storage adapter and a local file store. |
 | Q29 | Required | Pass lightweight references for large payloads and allow small inline results. |
 | Q30 | Required | M4 uses byte budgets, recency, pins, leases and dependency protection. Cost weighting remains deferred. |
-| Q31 | Deferred | Add named snapshots and comparisons eventually. Full experiment management is outside scope. |
+| Q31 | Required | M8 provides named provenance snapshots and comparisons. They hold no values. Full experiment management is outside scope. |
 | Q32 | Required | Developer-controlled versions determine compatibility. Automated assistance can follow. |
 | Q33 | Required | Default to exact equality. Permit validated stage-specific equivalence rules. |
 | Q34 | Required | Provide inspection, targeted invalidation, forced recomputation and clean verification within execution permissions. |

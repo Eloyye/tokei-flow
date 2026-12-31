@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import math
 import sys
 import weakref
@@ -103,6 +104,7 @@ __all__ = [
     "TokeiFlowError",
     "TransientScope",
     "TransientScopeClosedError",
+    "compare_snapshots",
     "failed",
     "is_cancelled",
     "pending",
@@ -349,6 +351,16 @@ class GraphBuilder:
             self._functions = {}
 
 
+def compare_snapshots(before: str, after: str) -> dict[str, Any]:
+    """Explain what changed between two exported snapshots.
+
+    Lists every node with its outcome and the direct causes of any new work.
+    """
+    document: dict[str, Any] = json.loads(_native.compare_snapshots(before, after))
+    comparison: dict[str, Any] = document["comparison"]
+    return comparison
+
+
 class Engine:
     """A synchronous engine with its own input snapshot and in-memory catalog."""
 
@@ -377,6 +389,30 @@ class Engine:
     def export_graph(self) -> str:
         """Encode the structural graph for offline inspection with tokeiflow inspect."""
         return self._native.export_graph()
+
+    def export_snapshot(self, name: str) -> str:
+        """Encode the identity of every input, parameter and current result.
+
+        Compare two with compare_snapshots or tokeiflow compare. A snapshot holds no values, so
+        it cannot restore a result.
+        """
+        return self._native.export_snapshot(name)
+
+    def start_profiling(self) -> None:
+        """Start counting and timing computations, discarding earlier counts."""
+        self._native.start_profiling()
+
+    def profile(self) -> dict[str, Any] | None:
+        """Return activity since profiling started, or None when profiling is off."""
+        return self._native.profile()
+
+    def export_profile(self) -> str:
+        """Encode the current profile for tokeiflow profile. Raises ValueError when it is off."""
+        return self._native.export_profile()
+
+    def stop_profiling(self) -> dict[str, Any] | None:
+        """Stop profiling and return the final report, or None when profiling was off."""
+        return self._native.stop_profiling()
 
     def inspect_catalog(self) -> dict[str, Any]:
         """Return cached evidence metadata without payloads."""
@@ -762,6 +798,30 @@ class Coordinator:
     def export_graph(self) -> str:
         """Encode the structural graph for offline inspection with tokeiflow inspect."""
         return self._native.export_graph()
+
+    def export_snapshot(self, name: str) -> str:
+        """Encode the identity of every input, parameter and current result, previews excluded.
+
+        Compare two with compare_snapshots or tokeiflow compare. A snapshot holds no values, so
+        it cannot restore a result.
+        """
+        return self._native.export_snapshot(name)
+
+    def start_profiling(self) -> None:
+        """Start counting and timing computations, discarding earlier counts."""
+        self._native.start_profiling()
+
+    def profile(self) -> dict[str, Any] | None:
+        """Return activity since profiling started, or None when profiling is off."""
+        return self._native.profile()
+
+    def export_profile(self) -> str:
+        """Encode the current profile for tokeiflow profile. Raises ValueError when it is off."""
+        return self._native.export_profile()
+
+    def stop_profiling(self) -> dict[str, Any] | None:
+        """Stop profiling and return the final report, or None when profiling was off."""
+        return self._native.stop_profiling()
 
     def inspect_catalog(self) -> dict[str, Any]:
         """Return validated catalog metadata (never includes provisional previews)."""

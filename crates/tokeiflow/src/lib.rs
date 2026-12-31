@@ -82,7 +82,9 @@ pub mod id;
 pub mod input;
 pub mod policy;
 pub mod preview;
+pub mod profile;
 mod retention;
+pub mod snapshot;
 #[cfg(feature = "storage")]
 pub mod storage;
 #[cfg(feature = "storage")]
@@ -145,6 +147,11 @@ pub use policy::{
     Priority, ReadMode, RetryPolicy, SupersessionPolicy,
 };
 pub use preview::{PreviewCacheInspection, PreviewEntrySummary};
+pub use profile::{NodeProfile, ProfileReport};
+pub use snapshot::{
+    ChangeCause, NodeComparison, NodeOutcome, NodeRecord, ProvenanceSnapshot, ResultRecord,
+    ResultStatus, SnapshotComparison,
+};
 pub use value::{
     ByteBlob, CanonicalEncoder, Canonicalizer, DynamicValue, EquivalenceContract,
     EquivalenceContractDescriptor, FlowValue, KEY_ENCODING_VERSION, TypedCanonicalizer,

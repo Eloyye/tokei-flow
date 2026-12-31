@@ -2,7 +2,7 @@
 
 TokeiFlow is an embeddable, incremental and interactive computation engine in Rust with synchronous and `asyncio`-compatible Python bindings designed for interactive video analysis applications. When an operator edits inputs, TokeiFlow determines which derived results remain valid, recomputes only the necessary dependency closure on demand or via concurrent host workers, coalesces compatible requests, guards publication with session epochs and generations, serves opt-in provisional previews without contaminating strict exports, prunes propagation on equivalent intermediate outputs, recovers compatible historical results after undo, and explains every decision in structured form.
 
-**M7 authorized external execution implemented (simulated providers only) · RFC 0001 revision 0.2**
+**M8 developer tooling implemented · No stable release yet · RFC 0001 revision 0.2**
 
 ## Python quick start
 
@@ -15,6 +15,9 @@ python -m pip install .
 python -I python/examples/basic_incremental.py
 python -I python/examples/two_stage_trial.py
 python -I python/examples/basic_incremental.py --export | tokeiflow inspect - --target C
+python -I python/examples/diagnose_change.py --out report
+tokeiflow compare report/before.json report/after.json
+tokeiflow inspect report/after.json --html --profile report/profile.json > graph.html
 ```
 
 `basic_incremental.py` demonstrates M2 synchronous incremental evaluation (25 → 29 → 25 with zero executions on undo), while `two_stage_trial.py` demonstrates the M3 interactive `Coordinator` across ball flights and automatic events (shared provisional previews, bounce isolation, strict export isolation, clean verification, and historical undo). See the [M3 interactive guide](docs/milestones/M3-interactive.md), [M6 scheduling guide](docs/milestones/M6-scheduling.md), and [M2 Python guide](docs/milestones/M2-python.md) for full Rust/Python API details.
@@ -33,8 +36,9 @@ The standalone Rust core crate lives in [`crates/tokeiflow`](crates/tokeiflow/Ca
 - **[Temporal planning (M5)](docs/milestones/M5-temporal.md)** separates frame coverage from executable work. A host-registered profile controls reuse. The Rust and Python APIs validate manifests, resolve conflicts, recheck proposals and assemble ordered results. Existing graphs and model policies stay unchanged.
 - **[Advanced interactive scheduling (M6)](docs/milestones/M6-scheduling.md)** adds configurable named execution pools (`PoolConfig`, `PoolId`), 4-level dynamic priorities with upstream priority inheritance and starvation-free dispatch aging (`Priority`, `set_target_priority`), isolated transient preview scopes (`TransientScope` with explicit `commit`/`discard` and zero persistent storage writes), and opt-in bounded speculative prefetch (`prefetch`, `set_prefetch_window`, `PrefetchReceipt`) that strictly yields to real demand and never writes to durable storage while purely speculative.
 - **[Authorized external execution (M7)](docs/milestones/M7-external.md)** adds computations that only an external service can run. An `ExternalCoordinator` proposes the missing work with estimates, requires a single-use approval, records every submission before contacting the backend, and recovers after lost replies and restarts without resubmitting. Requests, retries and prefetch cannot start external work. It has been tested with simulated providers only.
+- **[Developer tooling (M8)](docs/milestones/M8-tooling.md)** adds named snapshots that explain why a result changed, opt-in profiling of runs and reuse, and an interactive graph page that works offline. Snapshots hold identities, never values, so they cannot restore a result.
 
-Production partial inference, live external trials and M8 remain conditional on demonstrated host need.
+Production partial inference, live external trials, stable releases and further platforms remain conditional on demonstrated host need.
 
 ## Rust quick start
 
@@ -48,6 +52,7 @@ cargo run --locked --example interactive_trial
 cargo run --locked --release --example temporal_trial
 cargo run --locked --release --example scheduling_trial
 cargo run --locked --release --all-features --example external_trial
+cargo bench --locked --bench tooling_benchmarks
 cargo bench --locked --bench temporal_benchmarks
 cargo bench --locked --bench scheduling_benchmarks
 cargo bench --locked --bench engine_benchmarks
@@ -58,6 +63,7 @@ cargo bench --locked --bench coordinator_benchmarks
 
 | To understand… | Read |
 |---|---|
+| Why a result changed, which computation is slow, and the graph viewer | [M8 tooling guide](docs/milestones/M8-tooling.md) |
 | Remote jobs, approvals, the submission journal and recovery | [M7 external execution guide](docs/milestones/M7-external.md) |
 | Named pools, dynamic priorities, transient preview scopes, and bounded prefetch | [M6 scheduling guide](docs/milestones/M6-scheduling.md) |
 | Sampling, verified manifests, worker capabilities and synthetic measurements | [M5 temporal guide](docs/milestones/M5-temporal.md) |

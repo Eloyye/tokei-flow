@@ -459,6 +459,7 @@ impl CoordinatorState {
             dependent_targets: BTreeSet::new(),
             prior_binding: self.engine.binding(&comp.id).cloned(),
             origin: EvidenceOrigin::ExternalBackend,
+            timing: None,
         };
 
         let outer_defer = std::mem::replace(&mut self.defer_pool_pump, true);
