@@ -1621,6 +1621,31 @@ mod file_journal {
     }
 
     #[test]
+    fn journal_rejects_invalid_updates_and_recovers_after_failed_replace() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let coord = Coordinator::new(graph("project", 1)?)?;
+        submit(&open(&root, &Sim::new())?, &coord)?;
+        let journal = FileJournal::open(&root)?;
+        let original = journal.load()?;
+        let mut bad = original[0].clone();
+        bad.approval_reference.clear();
+        assert!(journal.commit(&[bad], &[]).is_err());
+        let mut duplicate = original[0].clone();
+        duplicate.submission = SubmissionId::from_digest(tokeiflow::Digest::from_bytes([7; 32]));
+        assert!(journal.commit(&[duplicate], &[]).is_err());
+
+        let pending = root.join(".tokeiflow-journal/pending");
+        fs::write(&pending, b"busy")?;
+        assert!(journal.commit(&[], &[original[0].submission]).is_err());
+        fs::remove_file(pending)?;
+        assert_eq!(journal.load()?, original);
+        drop(journal);
+        assert_eq!(FileJournal::open(&root)?.load()?, original);
+        Ok(())
+    }
+
+    #[test]
     fn damaged_journals_fail_to_open_and_are_never_reset() -> TestResult {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
@@ -1658,6 +1683,20 @@ mod file_journal {
         sim.finish_all();
         external.reconcile(&coord);
         assert!(coord.request("track", ReadMode::Strict)?.is_current());
+        Ok(())
+    }
+
+    #[test]
+    fn journal_rejects_an_inode_shared_outside_the_directory() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let coord = Coordinator::new(graph("project", 1)?)?;
+        submit(&open(&root, &Sim::new())?, &coord)?;
+        let alias = root.join("alias");
+        fs::hard_link(root.join(".tokeiflow-journal/journal"), &alias)?;
+        assert!(FileJournal::open(&root).is_err());
+        fs::remove_file(alias)?;
+        assert_eq!(FileJournal::open(&root)?.load()?.len(), 1);
         Ok(())
     }
 
@@ -1722,6 +1761,122 @@ fn fifty_concurrent_dispatches_start_one_job() -> TestResult {
         assert_eq!(host.submit_calls(), 1);
         assert_eq!(host.sim.provider().peak_per_key, 1);
     }
+    Ok(())
+}
+
+#[test]
+fn concurrent_dispatches_invoke_host_authority_at_most_once() -> TestResult {
+    let sim = Sim::new();
+    let coord = Coordinator::new(graph("project", 1)?)?;
+    let authority_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let release_rx = Arc::new(Mutex::new(release_rx));
+    let calls = Arc::clone(&authority_calls);
+
+    let external = ExternalCoordinator::open(
+        MemoryJournal::new(),
+        move |_: &ExternalProposal, _: &Approval| {
+            if calls.fetch_add(1, Ordering::SeqCst) != 0 {
+                return Err("unexpected concurrent authorization".to_owned());
+            }
+            let _ = entered_tx.send(());
+            lock(&release_rx)
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| Err("authorization was not released".to_owned()))
+        },
+    )?;
+    external.register_backend("sim", Arc::new(sim.clone()))?;
+
+    let first = external.propose(&coord, "track", "sim", ProposalOptions::default())?;
+    let approval = first.approve("user:42");
+    let second = external.propose(
+        &coord,
+        "track",
+        "sim",
+        ProposalOptions::default().valid_for(Duration::from_secs(3600)),
+    )?;
+    assert_ne!(first.proposal_id, second.proposal_id);
+    let second_approval = second.approve("user:42");
+
+    std::thread::scope(|scope| -> TestResult {
+        let holder = scope.spawn(|| external.dispatch(&coord, &approval));
+        entered_rx.recv_timeout(Duration::from_secs(5))?;
+
+        // Replaying the same single-use approval while in flight must fail closed before
+        // consulting host authority a second time.
+        assert!(matches!(
+            external.dispatch(&coord, &approval),
+            Err(ExternalError::Denied {
+                decision: DispatchAuthDecision::DeniedAlreadyUsed,
+                ..
+            })
+        ));
+        // A distinct proposal covering the same work must also fail closed before authority.
+        assert!(matches!(
+            external.dispatch(&coord, &second_approval),
+            Err(ExternalError::Denied {
+                decision: DispatchAuthDecision::DeniedActiveObligation,
+                ..
+            })
+        ));
+        // Proposing while the earlier proposal is in flight must not reuse it.
+        let third = external.propose(&coord, "track", "sim", ProposalOptions::default())?;
+        assert_ne!(third.proposal_id, first.proposal_id);
+
+        release_tx.send(Ok(()))?;
+        assert!(
+            holder
+                .join()
+                .map_err(|_| "dispatch thread panicked")?
+                .is_ok()
+        );
+        Ok(())
+    })?;
+
+    assert_eq!(authority_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(sim.provider().submit_calls, 1);
+    Ok(())
+}
+
+#[test]
+fn in_flight_dispatch_guard_releases_on_denial_and_panic() -> TestResult {
+    let sim = Sim::new();
+    let coord = Coordinator::new(graph("project", 1)?)?;
+    let attempt = Arc::new(AtomicUsize::new(0));
+    let step = Arc::clone(&attempt);
+
+    let external = ExternalCoordinator::open(
+        MemoryJournal::new(),
+        move |_: &ExternalProposal, _: &Approval| match step.fetch_add(1, Ordering::SeqCst) {
+            0 => Err("temporarily paused".to_owned()),
+            1 => panic!("simulated authority panic"),
+            _ => Ok(()),
+        },
+    )?;
+    external.register_backend("sim", Arc::new(sim.clone()))?;
+
+    let approval = external
+        .propose(&coord, "track", "sim", ProposalOptions::default())?
+        .approve("user:42");
+
+    // 1. Host denial releases the in-flight reservation.
+    assert!(matches!(
+        external.dispatch(&coord, &approval),
+        Err(ExternalError::Denied {
+            decision: DispatchAuthDecision::DeniedByHost,
+            ..
+        })
+    ));
+    // 2. Host panic also unwinds and releases the in-flight reservation.
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = external.dispatch(&coord, &approval);
+    }));
+    assert!(panicked.is_err());
+    // 3. A subsequent sequential dispatch succeeds cleanly.
+    external.dispatch(&coord, &approval)?;
+    assert_eq!(attempt.load(Ordering::SeqCst), 3);
+    assert_eq!(sim.provider().submit_calls, 1);
     Ok(())
 }
 

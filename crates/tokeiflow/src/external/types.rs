@@ -17,6 +17,7 @@ use crate::input::FailureInfo;
 use crate::policy::SupersessionPolicy;
 use crate::value::{CanonicalEncoder, ValueEnvelope, ValueSchema};
 
+use super::MAX_REFERENCE_BYTES;
 use crate::decision::DispatchAuthDecision;
 
 /// Longest failure code kept in the journal.
@@ -544,6 +545,7 @@ impl ObligationRecord {
     /// Check a record read from a journal. Journals are external data (A14).
     pub(super) fn validate(&self) -> Result<(), String> {
         let identifiers = [
+            ("approval_reference", self.approval_reference.as_str()),
             ("workspace", self.target.workspace.as_str()),
             ("node", self.target.node.as_str()),
             ("selection", self.target.selection.as_str()),
@@ -565,6 +567,20 @@ impl ObligationRecord {
             .chain(ports)
         {
             validate_identifier(kind, value).map_err(|err| err.to_string())?;
+        }
+        if self.approval_reference.len() > MAX_REFERENCE_BYTES {
+            return Err(format!(
+                "approval_reference must not exceed {MAX_REFERENCE_BYTES} bytes"
+            ));
+        }
+        if self
+            .failure_code
+            .as_deref()
+            .is_some_and(|code| code.len() > MAX_CODE_BYTES)
+        {
+            return Err(format!(
+                "failure_code must not exceed {MAX_CODE_BYTES} bytes"
+            ));
         }
         let confirmed = matches!(
             self.phase,
@@ -781,4 +797,64 @@ pub enum ExternalError {
         /// Reported reason.
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::id::Digest;
+
+    fn sample_record() -> ObligationRecord {
+        let zero = Digest::from_bytes([0; 32]);
+        ObligationRecord {
+            submission: SubmissionId::from_digest(zero),
+            sequence: 1,
+            proposal: ProposalId::from_digest(zero),
+            approval_reference: "ticket:42".to_owned(),
+            target: TargetId::new("ws", "node", "global"),
+            computation: ComputationKind::from("model"),
+            version: SemanticVersion::default(),
+            profile: ExecutionProfile::from("sim.gpu.v1"),
+            computation_key: ComputationKey::from_digest(zero),
+            backend: BackendId::from("sim"),
+            supersession: SupersessionPolicy::CompleteForReuse,
+            dependencies: BTreeMap::new(),
+            phase: ObligationPhase::Uncertain,
+            remote_id: None,
+            artifact: None,
+            failure_code: None,
+            cancel_requested: false,
+        }
+    }
+
+    #[test]
+    fn obligation_record_validates_approval_reference_and_failure_code_bounds() {
+        assert!(sample_record().validate().is_ok());
+
+        for bad_ref in [
+            String::new(),
+            "   ".to_owned(),
+            "ok\ninjected".to_owned(),
+            "\u{1b}[31mred".to_owned(),
+            "a".repeat(MAX_REFERENCE_BYTES + 1),
+        ] {
+            let mut record = sample_record();
+            record.approval_reference = bad_ref;
+            assert!(record.validate().is_err());
+        }
+
+        let mut max_ok = sample_record();
+        max_ok.approval_reference = "a".repeat(MAX_REFERENCE_BYTES);
+        assert!(max_ok.validate().is_ok());
+
+        let mut oversized_code = sample_record();
+        oversized_code.phase = ObligationPhase::Rejected;
+        oversized_code.failure_code = Some("e".repeat(MAX_CODE_BYTES + 1));
+        assert!(oversized_code.validate().is_err());
+
+        let mut valid_code = sample_record();
+        valid_code.phase = ObligationPhase::Rejected;
+        valid_code.failure_code = Some("e".repeat(MAX_CODE_BYTES));
+        assert!(valid_code.validate().is_ok());
+    }
 }

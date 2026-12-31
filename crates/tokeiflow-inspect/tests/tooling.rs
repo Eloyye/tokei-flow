@@ -166,6 +166,7 @@ fn page_embeds_escaped_data_and_loads_nothing() -> TestResult {
     assert!(!page.contains("__TOKEIFLOW_DATA__"));
     assert!(!page.contains("private-"));
     assert!(page.contains("default-src 'none'"));
+    assert!(!page.contains("'unsafe-inline'"));
     for loader in [
         "src=",
         "href=",
@@ -181,7 +182,12 @@ fn page_embeds_escaped_data_and_loads_nothing() -> TestResult {
         .split_once("<script id=\"data\" type=\"application/json\">")
         .ok_or("no data")?;
     let (data, rest) = rest.split_once("</script>").ok_or("unterminated")?;
-    assert!(!data.contains('<'));
+    for forbidden in ['<', '>', '&', '\u{2028}', '\u{2029}'] {
+        assert!(
+            !data.contains(forbidden),
+            "unescaped {forbidden:?} in JSON data"
+        );
+    }
     let data: Value = serde_json::from_str(data)?;
     let expected: Value = serde_json::from_str(&docs.snapshot)?;
     assert_eq!(data["snapshot"], expected["snapshot"]);
@@ -201,6 +207,29 @@ fn page_embeds_escaped_data_and_loads_nothing() -> TestResult {
     assert!(view(docs.graph.as_bytes(), Some(docs.graph.as_bytes()), None).is_err());
     let foreign = docs.profile.replace("\"label\"", "\"other\"");
     assert!(view(docs.graph.as_bytes(), Some(foreign.as_bytes()), None).is_err());
+    Ok(())
+}
+
+#[test]
+fn page_escapes_html_and_line_separator_characters_in_embedded_json() -> TestResult {
+    let mut graph = GraphBuilder::new();
+    graph.add_input_with_value("a&b<!--c-->\u{2028}\u{2029}", "v".to_owned())?;
+    let engine = Engine::new(graph.build()?);
+    let snapshot = export_snapshot(engine.capture_snapshot("snap<&>\u{2028}\u{2029}")?)?;
+    let page = view(snapshot.as_bytes(), None, None)?;
+    let (_, rest) = page
+        .split_once("<script id=\"data\" type=\"application/json\">")
+        .ok_or("no data")?;
+    let (data, _) = rest.split_once("</script>").ok_or("unterminated")?;
+    for forbidden in ['<', '>', '&', '\u{2028}', '\u{2029}'] {
+        assert!(!data.contains(forbidden), "unescaped {forbidden:?}");
+    }
+    let decoded: Value = serde_json::from_str(data)?;
+    assert_eq!(decoded["snapshot"]["name"], "snap<&>\u{2028}\u{2029}");
+    assert_eq!(
+        decoded["snapshot"]["graph"]["nodes"][0]["id"],
+        "a&b<!--c-->\u{2028}\u{2029}"
+    );
     Ok(())
 }
 
