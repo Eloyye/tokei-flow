@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Nothing may be loaded or sent. The page works from its own bytes. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-RW4Blb3MR9uAjai0izmwAKgJeSwGm1D2W+uPjqa+dTg='; script-src 'sha256-DVQXI95jiR0/0tWQcUMIU8eeeuyw3ljbbo1DmKedRh4='; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-RW4Blb3MR9uAjai0izmwAKgJeSwGm1D2W+uPjqa+dTg='; script-src 'sha256-gy6eMHIikIWJWaVPnOTLmmsQhEfJdxvBVBmVT2Qs+T8='; base-uri 'none'; form-action 'none'">
 <title>TokeiFlow graph</title>
 <style>
 :root {
@@ -242,7 +242,8 @@ const reach = node => {
 const routed = nodes.reduce((sum, node) => sum + reach(node) - node.column - 1, 0) <= 5000;
 for (const node of nodes) {
   const lane = [node];
-  for (let column = node.column + 1; routed && column < reach(node); column += 1) {
+  const lastColumn = routed ? reach(node) : node.column;
+  for (let column = node.column + 1; column < lastColumn; column += 1) {
     const waypoint = { column, y: 0, size: 14, left: [], right: [] };
     columns[column].push(waypoint);
     join(lane.at(-1), waypoint);
@@ -414,11 +415,15 @@ const jump = (node, label = node.id) => {
   return button;
 };
 const code = text => text ? el("code", "", text) : null;
-const links = (title, list, end) => list.length ? [
-  el("h3", "", title),
-  el("ul", "", ...list.map(edge => el("li", "", jump(edge[end]),
-    el("span", "muted", end === "from" ? ` as ${edge.port}` : ` reads it as ${edge.port}`)))),
-] : [];
+const links = (title, list, end) => {
+  if (!list.length) return [];
+  const items = el("ul", "");
+  for (const edge of list) {
+    const label = end === "from" ? ` as ${edge.port}` : ` reads it as ${edge.port}`;
+    items.append(el("li", "", jump(edge[end]), el("span", "muted", label)));
+  }
+  return [el("h3", "", title), items];
+};
 
 let selected = null;
 const select = node => {
