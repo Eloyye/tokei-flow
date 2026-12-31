@@ -1,4 +1,7 @@
-"""Build and test the installed release wheel from outside the source tree."""
+"""Test an installed release wheel from outside the source tree.
+
+Pass a wheel built for this interpreter, or nothing to build one first.
+"""
 
 import platform
 import subprocess
@@ -14,12 +17,15 @@ def main():
     (ROOT / "target").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="check-wheel-", dir=ROOT / "target") as tmp:
         work = Path(tmp)
-        subprocess.run(
-            ["maturin", "build", "--release", "--locked", "-i", sys.executable, "--out", work],
-            cwd=ROOT,
-            check=True,
-        )
-        (wheel,) = work.glob("*.whl")
+        if len(sys.argv) > 1:
+            wheel = Path(sys.argv[1]).resolve()
+        else:
+            subprocess.run(
+                ["maturin", "build", "--release", "--locked", "-i", sys.executable, "--out", work],
+                cwd=ROOT,
+                check=True,
+            )
+            (wheel,) = work.glob("*.whl")
         env = work / "clean"
         subprocess.run([sys.executable, "-m", "venv", env], check=True)
         python = env / "bin" / "python"

@@ -2,7 +2,7 @@
 
 [Project README](../README.md) · [Changelog](../CHANGELOG.md) · [Contributing](../CONTRIBUTING.md)
 
-Welcome to the TokeiFlow documentation. TokeiFlow `0.1.0` delivers an embeddable, incremental and interactive computation engine in Rust with synchronous and `asyncio`-compatible Python bindings and an offline developer CLI.
+Welcome to the TokeiFlow documentation. TokeiFlow `0.1.1` delivers an embeddable, incremental and interactive computation engine in Rust with synchronous and `asyncio`-compatible Python bindings and an offline developer CLI.
 
 ## User Guides
 

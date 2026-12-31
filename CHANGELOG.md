@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-31
+
+The library itself is unchanged from 0.1.0.
+
+### Added
+
+- Prebuilt Python wheels and a source distribution on each GitHub Release, with `SHA256SUMS`. The wheels cover CPython 3.10 to 3.15 on Linux (glibc 2.28+) and macOS, for x86-64 and arm64, and each is tested installed before it is published.
+
 ## [0.1.0] - 2026-12-30
 
 Initial pre-1.0 open-source release under the MIT License, delivering all eight planned capability milestones (M0–M8).
@@ -37,5 +45,6 @@ Initial pre-1.0 open-source release under the MIT License, delivering all eight 
 - **Open-source licensing & documentation:**
   - MIT License, reorganized product guides and architecture docs (`docs/`), archived RFC/ADR/milestone history (`docs/history/`), crate-level READMEs, and community guidelines (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`).
 
-[Unreleased]: https://github.com/Eloyye/tokei-flow/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Eloyye/tokei-flow/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Eloyye/tokei-flow/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Eloyye/tokei-flow/releases/tag/v0.1.0

@@ -1,7 +1,7 @@
 # TokeiFlow
 
 [![CI](https://github.com/Eloyye/tokei-flow/actions/workflows/ci.yml/badge.svg)](https://github.com/Eloyye/tokei-flow/actions/workflows/ci.yml)
-[![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.1.1-blue.svg)](CHANGELOG.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust 1.88+](https://img.shields.io/badge/rust-1.88%2B-orange.svg)](Cargo.toml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-3776ab.svg)](pyproject.toml)
@@ -49,13 +49,13 @@ Shared cross-language behavioral conformance fixtures live in [`fixtures/`](fixt
 
 - **Rust:** `1.88+` stable (Rust 2024 edition)
 - **Python:** `3.10+` GIL-enabled CPython (zero third-party Python runtime dependencies)
-- **Supported platforms (tested in CI):** Linux x86-64 and macOS arm64 (Windows support is deferred; see [Roadmap](docs/roadmap.md#post-01-goals))
+- **Supported platforms (tested in CI):** Linux x86-64 and macOS arm64. [Releases](https://github.com/Eloyye/tokei-flow/releases) also have tested wheels for Linux arm64 and macOS x86-64 (Windows support is deferred; see [Roadmap](docs/roadmap.md#post-01-goals))
 
 ## Quick Start
 
 ### Python
 
-Build and install the local package into an isolated virtual environment from the repository root:
+Each [release](https://github.com/Eloyye/tokei-flow/releases) has wheels for CPython 3.10 to 3.15 on Linux (glibc 2.28+) and macOS, which need no Rust. To build the package instead, install it into an isolated virtual environment from the repository root:
 
 ```sh
 python3 -m venv .venv
@@ -166,7 +166,7 @@ Browse the full [Documentation Index](docs/README.md):
 
 ## Status & Versioning
 
-TokeiFlow follows [Semantic Versioning](https://semver.org/) and is currently at **`0.1.0`** (pre-1.0). All eight planned capability milestones (M0–M8) are implemented and verified across Rust and Python conformance suites.
+TokeiFlow follows [Semantic Versioning](https://semver.org/) and is currently at **`0.1.1`** (pre-1.0). All eight planned capability milestones (M0–M8) are implemented and verified across Rust and Python conformance suites.
 
 - **Pre-1.0 APIs:** Public Rust and Python interfaces may evolve prior to `1.0.0` based on real-host integration experience.
 - **Registry publication:** Workspace crates currently retain `publish = false` pending real-application adoption and distribution review.

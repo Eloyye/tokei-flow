@@ -81,6 +81,11 @@ cargo kani --tests -p tokeiflow --output-format=terse --jobs
 3. Update relevant documentation under [`docs/`](docs/README.md) and add an entry under `[Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md) for user-visible changes.
 4. Open a pull request against `main` describing the motivation, changes, and verification performed.
 
+## Releasing
+
+1. Set the version in `Cargo.toml`, run `cargo check --workspace` to update `Cargo.lock`, and move the `[Unreleased]` changelog entries under the new version.
+2. After that is on `main`, push a tag named after the version, such as `v0.1.1`. [`release.yml`](.github/workflows/release.yml) builds and tests the wheels, then publishes them with the changelog entry.
+
 ## Reporting Bugs & Feature Requests
 
 - Open a [GitHub Issue](https://github.com/Eloyye/tokei-flow/issues) with a minimal reproduction (graph definition, inputs, expected vs. observed behavior, and Rust/Python versions).

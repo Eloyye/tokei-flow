@@ -6,7 +6,15 @@ The `tokeiflow` Python package wraps the Rust core with both a synchronous `Engi
 
 ## Installation and verification
 
-Use Rust 1.88+ and conventional GIL-enabled CPython 3.10+ with `venv` support on Linux x86-64 or macOS arm64. The Python package has zero third-party runtime dependencies. From the repository root:
+Each [release](https://github.com/Eloyye/tokei-flow/releases) has wheels for conventional GIL-enabled CPython 3.10 to 3.15 on Linux and macOS, for x86-64 and arm64. They need no Rust, and `SHA256SUMS` lists their hashes. To depend on one, pin its URL:
+
+```toml
+# pyproject.toml, with uv
+[tool.uv.sources]
+tokeiflow = { url = "https://github.com/Eloyye/tokei-flow/releases/download/v0.1.1/tokeiflow-0.1.1-cp315-cp315-macosx_11_0_arm64.whl" }
+```
+
+The Python package has zero third-party runtime dependencies. To build it, use Rust 1.88+ and CPython 3.10+ with `venv` support. From the repository root:
 
 ```sh
 python3 -m venv .venv
@@ -21,7 +29,7 @@ python -m pip install maturin==1.17.3
 python python/check_wheel.py
 ```
 
-[`check_wheel.py`](../../python/check_wheel.py) builds a locked release wheel, installs it into a new venv with `--no-index --no-deps`, runs the installed-package tests and standalone examples in isolated mode, and compares the installed and native inspector outputs. The temporary environment is removed on exit.
+[`check_wheel.py`](../../python/check_wheel.py) builds a locked release wheel, or takes the path of one, installs it into a new venv with `--no-index --no-deps`, runs the installed-package tests and standalone examples in isolated mode, and compares the installed and native inspector outputs. The temporary environment is removed on exit.
 
 ```sh
 cargo fmt --all -- --check

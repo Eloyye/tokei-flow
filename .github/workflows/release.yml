@@ -1,0 +1,119 @@
+name: Release
+
+# Pushing a tag such as v0.1.1 builds the wheels, tests each one installed, and attaches them to a
+# GitHub Release. Pull requests that change the packaging do everything except publish.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - pyproject.toml
+      - python/check_wheel.py
+      - crates/tokeiflow-python/Cargo.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  PYTHONS: "3.10 3.11 3.12 3.13 3.14 3.15"
+
+jobs:
+  wheels:
+    name: Wheels (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-15, target: aarch64-apple-darwin }
+          - { os: macos-15-intel, target: x86_64-apple-darwin }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v6
+        with:
+          python-version: |
+            3.10
+            3.11
+            3.12
+            3.13
+            3.14
+            3.15
+
+      - name: Build
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: v1.17.3
+          target: ${{ matrix.target }}
+          manylinux: 2_28
+          args: --release --locked --out dist -i ${{ env.PYTHONS }}
+
+      - name: Test each installed wheel
+        run: |
+          for version in $PYTHONS; do
+            "python$version" python/check_wheel.py dist/*"-cp${version/./}-cp${version/./}-"*.whl
+          done
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist
+          if-no-files-found: error
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: v1.17.3
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: dist-source
+          path: dist
+          if-no-files-found: error
+
+  publish:
+    name: GitHub Release
+    if: github.ref_type == 'tag'
+    needs: [wheels, sdist]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check that the tag names this version
+        run: |
+          for file in dist/*; do
+            [[ "$file" == "dist/tokeiflow-${GITHUB_REF_NAME#v}"[-.]* ]] || { echo "$file is not $GITHUB_REF_NAME"; exit 1; }
+          done
+
+      - name: Publish with the changelog entry and checksums
+        run: |
+          awk -v version="${GITHUB_REF_NAME#v}" '
+            /^## \[/ { found = index($0, "[" version "]") > 0; next }
+            /^\[.*\]: / { found = 0 }
+            found' CHANGELOG.md > notes.md
+          grep -q . notes.md
+          (cd dist && sha256sum * > SHA256SUMS)
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md
