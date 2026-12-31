@@ -63,14 +63,19 @@ fn seconds(value: f64) -> PyResult<Duration> {
         .map_err(|_| PyValueError::new_err("expected a non-negative finite number of seconds"))
 }
 
-/// Read metadata a host callback returned. Values never pass through JSON.
-fn parse<T: DeserializeOwned>(value: &Bound<'_, PyAny>) -> PyResult<T> {
-    let json = value
-        .py()
-        .import("json")?
-        .call_method1("dumps", (value,))?
-        .extract::<String>()?;
-    serde_json::from_str(&json).map_err(|e| PyValueError::new_err(e.to_string()))
+const MAX_JOURNAL_JSON_BYTES: usize = 32 << 20;
+const MAX_ESTIMATE_JSON_BYTES: usize = 1 << 20;
+
+/// Read metadata a host callback returned, bounded to `limit` bytes. Values never pass through JSON.
+fn parse<T: DeserializeOwned>(value: &Bound<'_, PyAny>, limit: usize) -> PyResult<T> {
+    let json = value.py().import("json")?.call_method1("dumps", (value,))?;
+    let data = json.extract::<&str>()?;
+    if data.len() > limit {
+        return Err(PyValueError::new_err(format!(
+            "external metadata exceeds {limit} bytes"
+        )));
+    }
+    serde_json::from_str(data).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 /// Weak access to the Python object that owns every host callback.
@@ -103,7 +108,7 @@ impl JournalAdapter for HostJournal {
     fn load(&self) -> io::Result<Vec<ObligationRecord>> {
         Python::attach(|py| {
             let records = self.0.get(py)?.getattr("journal")?.call_method0("load")?;
-            parse(&records)
+            parse(&records, MAX_JOURNAL_JSON_BYTES)
         })
         .map_err(|err: PyErr| io::Error::other(err.to_string()))
     }
@@ -202,8 +207,13 @@ impl ExternalBackend for HostBackend {
     }
 
     fn estimate(&self, work: &ExternalWork) -> Result<ResourceEstimate, String> {
-        Python::attach(|py| parse(&self.call(py, "estimate", (work_dict(py, work)?,))?))
-            .map_err(|err: PyErr| err.to_string())
+        Python::attach(|py| {
+            parse(
+                &self.call(py, "estimate", (work_dict(py, work)?,))?,
+                MAX_ESTIMATE_JSON_BYTES,
+            )
+        })
+        .map_err(|err: PyErr| err.to_string())
     }
 
     fn submit(&self, submission: SubmissionId, work: &ExternalWork) -> SubmitReply {

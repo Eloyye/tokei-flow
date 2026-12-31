@@ -129,6 +129,9 @@ mod file {
                 .transpose()?
                 .unwrap_or_default()
             {
+                record
+                    .validate()
+                    .map_err(|_| invalid("journal contains an invalid record"))?;
                 if records.insert(record.submission, record).is_some() {
                     return Err(invalid("journal repeats a submission"));
                 }
@@ -157,7 +160,18 @@ mod file {
             if bytes.len() as u64 > MAX_JOURNAL {
                 return Err(invalid("journal is full; forget finished submissions"));
             }
-            self.files.replace(NAME, &bytes)?;
+            if let Err(err) = self.files.replace(NAME, &bytes) {
+                // The rename may have succeeded before a directory sync error. Reconcile the
+                // in-memory snapshot with disk so the next commit cannot drop persisted records.
+                if self
+                    .files
+                    .load(NAME, MAX_JOURNAL)
+                    .is_ok_and(|other| other.as_deref() == Some(bytes.as_slice()))
+                {
+                    *records = next;
+                }
+                return Err(err);
+            }
             *records = next;
             Ok(())
         }

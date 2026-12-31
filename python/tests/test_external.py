@@ -308,6 +308,34 @@ class ExternalTests(TestCase):
             with self.assertRaises(tf.ExternalError):
                 start(broken, provider)
 
+            # Tampered approval_reference (control characters or oversized) must be rejected.
+            valid_record = json.loads(next(iter(journal.records.values())))
+            for bad_ref in ("", "line1\nline2", "x" * 513):
+                tampered = DictJournal()
+                mutated = dict(valid_record, approval_reference=bad_ref)
+                tampered.records[mutated["submission"]] = json.dumps(mutated)
+                with self.assertRaises(tf.ExternalError):
+                    start(tampered, provider)
+
+            # Oversized backend estimate metadata must fail closed.
+            class HugeEstimateProvider(Provider):
+                def estimate(self, work):
+                    return tf.ResourceEstimate(
+                        cost=tf.CostEstimate("U" * (1 << 20), 1),
+                    )
+
+            bounded = start(DictJournal(), HugeEstimateProvider())
+            with self.assertRaises(tf.ExternalError):
+                bounded.propose(coord, "track", "sim")
+
+            # Failed backend registration must not leave stale entries or overwrite existing ones.
+            with self.assertRaises(tf.IdentityError):
+                external.register_backend("bad\nname", provider)
+            self.assertNotIn("bad\nname", external._host.backends)
+            with self.assertRaises(tf.ExternalError):
+                external.register_backend("sim", Provider())
+            self.assertIs(external._host.backends["sim"]._backend, provider)
+
     def test_cancellation_and_workspace_switches(self):
         provider = Provider()
         external = start(DictJournal(), provider)
