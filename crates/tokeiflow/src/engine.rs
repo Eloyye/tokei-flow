@@ -6,14 +6,17 @@
 //! - Input mutations (`set_input`, `set_input_state`, `set_input_absent`, `set_input_unavailable`, `set_input_failed`) that update the snapshot without running any computations.
 //! - Side-effect-free planning (`plan`, `plan_with`) via `&self`.
 //! - Demand-driven synchronous evaluation (`evaluate`, `evaluate_typed`, `evaluate_with`, `evaluate_typed_with`).
-//! - Targeted inspection (`inspect_graph`, `inspect_catalog`, `inspect_provenance`) and cache invalidation (`invalidate_node`, `invalidate_key`, `clear_catalog`).
+//! - Targeted inspection (`inspect_graph`, `inspect_catalog`, `inspect_provenance`, `capture_snapshot`) and cache invalidation (`invalidate_node`, `invalidate_key`, `clear_catalog`).
 //! - External restored evidence ingestion (`record_external_evidence`) with exact representation separation and conflict detection (M0-Q2).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
 
 use crate::catalog::{
     Catalog, CatalogEntry, CatalogInspection, CatalogSlot, DependencyEvidence, EvidenceOrigin,
 };
+use crate::clock::{Clock, SystemClock};
 use crate::computation::{
     CachePolicy, ComputationDefinition, Invocation, PortKind, ResolvedPortValue,
 };
@@ -34,9 +37,11 @@ use crate::graph::{
 };
 use crate::id::{
     ArtifactId, AttemptId, ComputationKey, ContentDigest, EquivalenceDigest, ExecutionProfile,
-    Generation, NodeId, PlanId, PortName, Revision, TargetId,
+    Generation, NodeId, PlanId, PortName, Revision, TargetId, validate_identifier,
 };
 use crate::input::{FailureInfo, InputSnapshot, InputState, InputStateKind, UnavailabilityReason};
+use crate::profile::{AttemptTiming, ProfileReport, Profiler, RunEnd};
+use crate::snapshot::{NodeRecord, ProvenanceSnapshot, ResultRecord};
 use crate::value::{
     CanonicalEncoder, EquivalenceContract, EquivalenceContractDescriptor, FlowValue,
     KEY_ENCODING_VERSION, ValueEnvelope, domains,
@@ -117,6 +122,7 @@ pub struct Engine {
     current_bindings: BTreeMap<NodeId, NodeBinding>,
     last_evaluated_inputs: BTreeMap<NodeId, (InputStateKind, Option<ArtifactId>)>,
     next_generation: Generation,
+    profiler: Option<Profiler>,
 }
 
 impl Engine {
@@ -161,6 +167,7 @@ impl Engine {
             current_bindings: BTreeMap::new(),
             last_evaluated_inputs: BTreeMap::new(),
             next_generation: Generation(0),
+            profiler: None,
         }
     }
 
@@ -246,6 +253,110 @@ impl Engine {
             equivalence_contract: binding.equivalence_contract.clone(),
             dependencies: binding.dependencies.clone(),
         })
+    }
+
+    /// Record the identity of every input, parameter and current result under `name`.
+    ///
+    /// Starts no work and copies no values. A result is recorded as current exactly when
+    /// [`Engine::inspect_provenance`] would return it.
+    pub fn capture_snapshot(
+        &self,
+        name: impl Into<String>,
+    ) -> Result<ProvenanceSnapshot, IdentityError> {
+        let name = name.into();
+        validate_identifier("snapshot", &name)?;
+        let mut nodes = BTreeMap::new();
+        for id in self.graph.topological_order() {
+            let record = match self.graph.node(id) {
+                Some(GraphNode::Input(_)) => {
+                    let state = self.snapshot.get(id);
+                    NodeRecord::Input {
+                        state: state.map_or(InputStateKind::Unavailable, InputState::kind),
+                        artifact_id: match state {
+                            Some(InputState::Available(value)) => Some(value.artifact_id()),
+                            _ => None,
+                        },
+                    }
+                }
+                Some(GraphNode::Computation(comp)) => NodeRecord::Computation {
+                    parameters: comp
+                        .parameters
+                        .iter()
+                        .map(|(key, value)| (key.to_owned(), value.artifact_id()))
+                        .collect(),
+                    result: self.result_record(comp, &nodes),
+                },
+                None => continue,
+            };
+            nodes.insert(id.clone(), record);
+        }
+        Ok(ProvenanceSnapshot {
+            name,
+            graph: self.graph.inspect(),
+            nodes,
+        })
+    }
+
+    // Upstream nodes are already in `earlier`, so one pass covers every dependency closure.
+    fn result_record(
+        &self,
+        comp: &ComputationNode,
+        earlier: &BTreeMap<NodeId, NodeRecord>,
+    ) -> ResultRecord {
+        let Some(binding) = self.current_bindings.get(&comp.id) else {
+            return ResultRecord::Missing;
+        };
+        let upstream_current = comp.bindings.values().all(|source| match source {
+            PortBinding::IntentionallyAbsent => true,
+            PortBinding::Node(id) => !matches!(
+                earlier.get(id),
+                Some(NodeRecord::Computation {
+                    result: ResultRecord::Stale | ResultRecord::Missing,
+                    ..
+                })
+            ),
+        });
+        if upstream_current && self.check_current_binding(comp).is_some() {
+            ResultRecord::Current {
+                computation_key: binding.computation_key,
+                artifact_id: binding.artifact_id,
+                equivalence_digest: binding.equivalence_digest,
+            }
+        } else {
+            ResultRecord::Stale
+        }
+    }
+
+    /// Start counting and timing computations, discarding any earlier counts.
+    pub fn start_profiling(&mut self) {
+        self.start_profiling_with_clock(Arc::new(SystemClock::new()));
+    }
+
+    /// Start profiling against a caller-supplied [`Clock`].
+    pub fn start_profiling_with_clock(&mut self, clock: Arc<dyn Clock>) {
+        self.profiler = Some(Profiler::new(clock));
+    }
+
+    /// Activity since profiling started, or `None` when profiling is off.
+    pub fn profile(&self) -> Option<ProfileReport> {
+        self.profiler.as_ref().map(Profiler::report)
+    }
+
+    /// Stop profiling and return the final report, or `None` when profiling was off.
+    pub fn stop_profiling(&mut self) -> Option<ProfileReport> {
+        self.profiler.take().map(|profiler| profiler.report())
+    }
+
+    pub(crate) fn profiler_mut(&mut self) -> Option<&mut Profiler> {
+        self.profiler.as_mut()
+    }
+
+    pub(crate) fn profile_now(&self) -> Option<Duration> {
+        self.profiler.as_ref().map(Profiler::now)
+    }
+
+    pub(crate) fn admit_timing(&self) -> Option<AttemptTiming> {
+        self.profile_now().map(AttemptTiming::admitted)
     }
 
     // Check direct edges only. The caller visits every reachable computation once,
@@ -1037,6 +1148,11 @@ impl Engine {
             prev.equivalence_digest != entry.equivalence_digest
                 || prev.equivalence_contract != entry.equivalence_contract
         });
+        if reconsideration != ReconsiderationReason::Unchanged
+            && let Some(profiler) = &mut self.profiler
+        {
+            profiler.record_reuse(comp);
+        }
 
         self.current_bindings.insert(
             comp.id.clone(),
@@ -1068,6 +1184,25 @@ impl Engine {
             },
             res_node,
         )
+    }
+
+    fn invoke_profiled(
+        &mut self,
+        comp: &ComputationNode,
+        def: &ComputationDefinition,
+        invocation: &Invocation<'_>,
+    ) -> Result<ValueEnvelope, ComputationError> {
+        let timing = self.admit_timing();
+        let output = def.invoke(invocation);
+        if let (Some(timing), Some(profiler)) = (timing, &mut self.profiler) {
+            let end = match &output {
+                Ok(_) => RunEnd::Completed,
+                Err(ComputationError::Cancelled) => RunEnd::Cancelled,
+                Err(_) => RunEnd::Failed,
+            };
+            profiler.record_run(comp, timing, end, false, false);
+        }
+        output
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1106,7 +1241,7 @@ impl Engine {
         // A failed execution or output validation must not leave a current binding.
         // The prior value is still available to this pass for change pruning.
         self.current_bindings.remove(&comp.id);
-        let output_env = match def.invoke(&invocation) {
+        let output_env = match self.invoke_profiled(comp, def, &invocation) {
             Ok(env) => env,
             Err(err) => {
                 let failure = computation_error_to_failure(&err);

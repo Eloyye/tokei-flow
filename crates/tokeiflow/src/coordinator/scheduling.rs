@@ -309,11 +309,15 @@ impl CoordinatorState {
             else {
                 continue;
             };
+            let now = self.engine.profile_now();
             let is_speculative = {
                 let Some(att) = self.attempts.get_mut(&queued.attempt_id) else {
                     continue;
                 };
                 att.lifecycle = AttemptLifecycle::Running;
+                if let (Some(timing), Some(now)) = (&mut att.timing, now) {
+                    timing.start(now);
+                }
                 att.is_speculative
             };
             queued

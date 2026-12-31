@@ -18,7 +18,7 @@ use tokeiflow::{
 use crate::value::{State, to_python};
 use crate::{
     CoordinatorError, QueueSaturatedError, RequestCancelledError, RequestTimeoutError,
-    TransientScopeClosedError, details, eval_error, identity_error, metadata,
+    TransientScopeClosedError, details, eval_error, export_profile, identity_error, metadata,
 };
 
 pub(crate) fn coordinator_error(error: CoreCoordinatorError) -> PyErr {
@@ -920,6 +920,29 @@ impl NativeCoordinator {
 
     fn export_graph(&self) -> PyResult<String> {
         tokeiflow_inspect::export(self.inner.inspect_graph()).map_err(PyValueError::new_err)
+    }
+
+    fn export_snapshot(&self, py: Python<'_>, name: String) -> PyResult<String> {
+        let snapshot = py
+            .detach(move || self.inner.capture_snapshot(name))
+            .map_err(identity_error)?;
+        tokeiflow_inspect::export_snapshot(snapshot).map_err(PyValueError::new_err)
+    }
+
+    fn start_profiling(&self, py: Python<'_>) {
+        py.detach(|| self.inner.start_profiling());
+    }
+
+    fn profile(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        metadata(py, &py.detach(|| self.inner.profile()))
+    }
+
+    fn export_profile(&self, py: Python<'_>) -> PyResult<String> {
+        export_profile(py.detach(|| self.inner.profile()))
+    }
+
+    fn stop_profiling(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        metadata(py, &py.detach(|| self.inner.stop_profiling()))
     }
 
     fn inspect_catalog(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {

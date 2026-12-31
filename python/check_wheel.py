@@ -34,23 +34,28 @@ def main():
         example = ROOT / "python" / "examples" / "basic_incremental.py"
         run(example)
         run(ROOT / "python" / "examples" / "two_stage_trial.py")
-        document = run(example, "--export", capture=True)
-        outputs = []
-        for command in (
-            [env / "bin" / "tokeiflow"],
-            ["cargo", "run", "--locked", "-q", "-p", "tokeiflow-inspect", "--"],
+        (work / "graph.json").write_bytes(run(example, "--export", capture=True))
+        run(ROOT / "python" / "examples" / "diagnose_change.py", "--out", work)
+        graph, before, after, profile = (
+            work / name for name in ("graph.json", "before.json", "after.json", "profile.json")
+        )
+        for arguments in (
+            ["inspect", graph, "--target", "C", "--json"],
+            ["inspect", after, "--html", "--profile", profile],
+            ["compare", before, after],
+            ["profile", profile],
         ):
-            outputs.append(
+            wheel_output, native_output = (
                 subprocess.run(
-                    [*command, "inspect", "-", "--target", "C", "--json"],
-                    input=document,
-                    check=True,
-                    cwd=ROOT,
-                    capture_output=True,
+                    [*command, *arguments], check=True, cwd=ROOT, capture_output=True
                 ).stdout
+                for command in (
+                    [env / "bin" / "tokeiflow"],
+                    ["cargo", "run", "--locked", "-q", "-p", "tokeiflow-inspect", "--"],
+                )
             )
-        if outputs[0] != outputs[1]:
-            raise RuntimeError("native and wheel CLI output differs")
+            if wheel_output != native_output:
+                raise RuntimeError(f"native and wheel output differs for {arguments[0]}")
 
 
 if __name__ == "__main__":

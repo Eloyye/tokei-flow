@@ -7,12 +7,15 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use std::collections::BTreeMap;
+
 use common::reference_oracle::{CleanOutcome, evaluate_clean};
 use proptest::prelude::*;
 use tokeiflow::{
-    CachePolicy, ComputationDefinition, ComputationError, Engine, EvalError, EvalOptions,
-    FailureInfo, GraphBuilder, InputState, NodeBuilder, NodeId, PlanOutcome, Scope,
-    SemanticVersion, UnavailabilityReason, ValueEnvelope,
+    CachePolicy, ChangeCause, ComputationDefinition, ComputationError, Engine, EvalError,
+    EvalOptions, FailureInfo, GraphBuilder, InputState, NodeBuilder, NodeId, NodeOutcome,
+    NodeRecord, PlanOutcome, ProvenanceSnapshot, ResultRecord, Scope, SemanticVersion,
+    UnavailabilityReason, ValueEnvelope,
 };
 
 /// Operator kind for generated computation nodes.
@@ -389,8 +392,182 @@ fn verify_evaluation_step(
     Ok(())
 }
 
+type GeneratedTrace = (usize, Vec<i64>, Vec<GeneratedNodeSpec>, Vec<EditAction>);
+type Captured = (ProvenanceSnapshot, BTreeMap<NodeId, ValueEnvelope>);
+
+/// Capture a snapshot, check it against `inspect_provenance`, and pair it with the values a
+/// clean run gives for every result it calls current.
+fn capture_checked(engine: &Engine, name: String) -> Result<Captured, TestCaseError> {
+    let snapshot = engine
+        .capture_snapshot(name)
+        .map_err(|e| TestCaseError::fail(e.to_string()))?;
+    let mut values = BTreeMap::new();
+    for (node, record) in &snapshot.nodes {
+        let provenance = engine.inspect_provenance(node.clone());
+        match record {
+            NodeRecord::Computation {
+                result:
+                    ResultRecord::Current {
+                        computation_key,
+                        artifact_id,
+                        equivalence_digest,
+                    },
+                ..
+            } => {
+                let provenance =
+                    provenance.ok_or_else(|| TestCaseError::fail("current without provenance"))?;
+                prop_assert_eq!(provenance.computation_key, *computation_key);
+                prop_assert_eq!(provenance.artifact_id, *artifact_id);
+                prop_assert_eq!(provenance.equivalence_digest, *equivalence_digest);
+                let CleanOutcome::Available(value) =
+                    evaluate_clean(engine.graph(), engine.snapshot(), node)
+                else {
+                    return Err(TestCaseError::fail("current result has no clean value"));
+                };
+                prop_assert_eq!(value.artifact_id(), *artifact_id);
+                values.insert(node.clone(), value);
+            }
+            _ => prop_assert!(provenance.is_none(), "{node} has provenance but {record:?}"),
+        }
+    }
+    Ok((snapshot, values))
+}
+
+fn result_key(snapshot: &ProvenanceSnapshot, node: &NodeId) -> Option<tokeiflow::ComputationKey> {
+    match snapshot.nodes.get(node)? {
+        NodeRecord::Computation {
+            result: ResultRecord::Current {
+                computation_key, ..
+            },
+            ..
+        } => Some(*computation_key),
+        _ => None,
+    }
+}
+
+fn source<'a>(snapshot: &'a ProvenanceSnapshot, to: &NodeId, port: &str) -> Option<&'a NodeId> {
+    let mut edges = snapshot.graph.edges.iter();
+    let edge = edges.find(|edge| &edge.to == to && edge.port.as_str() == port)?;
+    Some(&edge.from)
+}
+
+/// Every verdict must agree with the clean values, and every new key must have a cause.
+fn check_comparison(before: &Captured, after: &Captured) -> Result<(), TestCaseError> {
+    let comparison = before.0.compare(&after.0);
+    for entry in &comparison.nodes {
+        let node = &entry.node;
+        let keys = (result_key(&before.0, node), result_key(&after.0, node));
+        let (Some(old_key), Some(new_key)) = keys else {
+            prop_assert!(
+                !matches!(
+                    entry.outcome,
+                    NodeOutcome::SameResult | NodeOutcome::ResultChanged | NodeOutcome::Disputed
+                ),
+                "{entry:?} compares a missing result"
+            );
+            continue;
+        };
+        let same_value = before.1.get(node) == after.1.get(node);
+        let expected = match (old_key == new_key, same_value) {
+            (true, true) => NodeOutcome::Unchanged,
+            (false, true) => NodeOutcome::SameResult,
+            (false, false) => NodeOutcome::ResultChanged,
+            (true, false) => NodeOutcome::Disputed,
+        };
+        prop_assert_eq!(entry.outcome, expected);
+        // Every generated algorithm is a pure function of its declared inputs.
+        prop_assert_ne!(entry.outcome, NodeOutcome::Disputed);
+        prop_assert_eq!(entry.causes.is_empty(), old_key == new_key, "{:?}", entry);
+        for cause in &entry.causes {
+            let ChangeCause::Input { port, .. } = cause else {
+                continue;
+            };
+            let (old, new) = (
+                source(&before.0, node, port.as_str()),
+                source(&after.0, node, port.as_str()),
+            );
+            // With the same wiring, following the cause upstream must lead to a difference.
+            if let (Some(old), Some(new)) = (old, new)
+                && old == new
+            {
+                let upstream = comparison.node(new).map(|entry| entry.outcome);
+                prop_assert!(
+                    !matches!(
+                        upstream,
+                        Some(NodeOutcome::Unchanged | NodeOutcome::SameResult)
+                    ),
+                    "{entry:?} blames {new}, which is {upstream:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Replay a trace. Capture after every step that can create or drop a result.
+fn capture_trace(name: &str, trace: &GeneratedTrace) -> Result<Vec<Captured>, TestCaseError> {
+    let (num_inputs, initial_inputs, specs, actions) = trace;
+    let (mut engine, _) = build_generated_engine(*num_inputs, initial_inputs, specs)
+        .map_err(|e| TestCaseError::fail(format!("graph build failed: {e}")))?;
+    let mut captured = vec![capture_checked(&engine, format!("{name} 0"))?];
+    for (step, action) in actions.iter().enumerate() {
+        let (input_idx, state) = match *action {
+            EditAction::SetValue { input_idx, value } => (input_idx, InputState::available(value)),
+            EditAction::UndoToHistory { input_idx, .. } => {
+                (input_idx, InputState::available(initial_inputs[input_idx]))
+            }
+            EditAction::SetAbsent { input_idx } => (input_idx, Ok(InputState::IntentionallyAbsent)),
+            EditAction::SetUnavailable { input_idx } => {
+                (input_idx, Ok(InputState::pending(None::<String>)))
+            }
+            EditAction::SetFailed { input_idx } => {
+                (input_idx, Ok(InputState::failed("in_fail", "injected")))
+            }
+            EditAction::InvalidateNode { comp_idx } => {
+                engine
+                    .invalidate_node(format!("comp_{comp_idx}"))
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                captured.push(capture_checked(&engine, format!("{name} {step}"))?);
+                continue;
+            }
+            EditAction::Evaluate { target_idx, .. } => {
+                // Blocked and failed targets are part of what a snapshot has to describe.
+                let _ = engine.evaluate(node_name(*num_inputs, target_idx));
+                captured.push(capture_checked(&engine, format!("{name} {step}"))?);
+                continue;
+            }
+        };
+        let state = state.map_err(|e| TestCaseError::fail(e.to_string()))?;
+        engine
+            .set_input_state(format!("in_{input_idx}"), state)
+            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+    }
+    Ok(captured)
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn snapshot_comparisons_match_clean_runs_and_explain_every_new_key(
+        first in arb_graph_and_trace(),
+        second in arb_graph_and_trace(),
+    ) {
+        let (first, second) = (capture_trace("a", &first)?, capture_trace("b", &second)?);
+        for pair in first.windows(2) {
+            check_comparison(&pair[0], &pair[1])?;
+        }
+        // The two graphs share node names but not wiring, algorithms or inputs.
+        for (before, after) in [
+            (first.first(), first.last()),
+            (first.last(), second.last()),
+            (second.last(), first.last()),
+        ] {
+            if let (Some(before), Some(after)) = (before, after) {
+                check_comparison(before, after)?;
+            }
+        }
+    }
 
     #[test]
     fn differential_random_dags_and_edit_traces_match_clean_oracle(

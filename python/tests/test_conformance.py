@@ -72,6 +72,48 @@ class Conformance(TestCase):
                 else:
                     self.assertEqual(status["Reused"]["source"], step["reason"])
 
+    def test_shared_tooling_v1(self):
+        fixture = json.loads(FIXTURE.with_name("tooling-v1.json").read_text(encoding="utf-8"))
+        self.assertEqual(fixture["version"], 1)
+        graph = tf.GraphBuilder()
+        graph.add_input("A", int)
+        graph.add_input("B", int)
+        graph.register(
+            "abs", abs, version=(1, 0, 0), inputs={"x": int}, output=int, positional=("x",)
+        )
+        graph.register(
+            "plus",
+            lambda x, y: x + (y or 0),
+            version=(1, 0, 0),
+            inputs={"x": int},
+            optional={"y": int},
+            output=int,
+        )
+        graph.add_node("C", "abs", {"x": "A"})
+        graph.add_node("D", "plus", {"x": "C", "y": "B"})
+        engine = graph.build()
+        engine.start_profiling()
+        before = None
+        for step in fixture["steps"]:
+            engine.set_input("A", step["a"])
+            engine.set_input("B", tf.ABSENT if step["b"] == "absent" else step["b"])
+            if step["request"]:
+                engine.evaluate("D")
+            after = engine.export_snapshot(step["name"])
+            if before is not None:
+                comparison = tf.compare_snapshots(before, after)
+                changes = {
+                    entry["node"]: [entry["outcome"], entry["causes"]]
+                    for entry in comparison["nodes"]
+                    if entry["outcome"] != "Unchanged"
+                }
+                self.assertEqual(changes, step["changes"], step["name"])
+            before = after
+        self.assertEqual(json.loads(before)["snapshot"]["nodes"], fixture["last_records"])
+        for entry in engine.stop_profiling()["nodes"]:
+            self.assertEqual(entry["completed"], fixture["completed"][entry["node"]])
+            self.assertEqual(entry["reused"], fixture["reused"][entry["node"]])
+
     def test_shared_interactive_v1(self):
         interactive_fixture = (
             Path(__file__).resolve().parents[2] / "fixtures" / "interactive-v1.json"

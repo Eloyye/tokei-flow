@@ -1,39 +1,150 @@
-//! Versioned, read-only inspection of TokeiFlow graphs. No algorithms are loaded.
+//! Versioned, read-only inspection of TokeiFlow graphs, snapshots and profiles.
+//! No algorithms are loaded.
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{self, Read};
 
 use serde::{Deserialize, Serialize};
-use tokeiflow::{GraphInspection, NodeId, NodeRoleSummary, PortKind, Scope};
+use tokeiflow::{
+    GraphInspection, InputStateKind, KEY_ENCODING_VERSION, NodeId, NodeRecord, NodeRoleSummary,
+    PortKind, ProfileReport, ProvenanceSnapshot, ResultRecord, Scope, SnapshotComparison,
+    VALUE_ENCODING_VERSION,
+};
+
+mod text;
 
 const VERSION: u32 = 1;
-const MAX_BYTES: usize = 1 << 20;
-const USAGE: &str = "Usage: tokeiflow inspect FILE [--target NODE] [--json]\nUse - for stdin. Only structural graph metadata is read.";
+// Snapshots hold digests. Digests from two encodings cannot be compared, so a new encoding
+// needs a new document version.
+const _: () = assert!(KEY_ENCODING_VERSION == 1 && VALUE_ENCODING_VERSION == 1);
+const MAX_GRAPH_BYTES: usize = 1 << 20;
+const MAX_BYTES: usize = 16 << 20;
+const VIEWER: &str = include_str!("viewer.html");
+const VIEWER_DATA: &str = "__TOKEIFLOW_DATA__";
+const USAGE: &str = "\
+Usage:
+  tokeiflow inspect FILE [--target NODE] [--json | --html [--profile PROFILE]]
+  tokeiflow compare BEFORE AFTER [--json]
+  tokeiflow profile FILE
 
-#[derive(Serialize, Deserialize)]
+inspect  Show an exported graph or snapshot. --html writes a self-contained page.
+compare  Explain what changed between two snapshots.
+profile  Show how often each computation ran, how long it took and what was reused.
+
+Use - for stdin. Files hold names, identities and timings. They never hold values.";
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Export {
+struct Document {
     version: u32,
-    graph: GraphInspection,
+    graph: Option<GraphInspection>,
+    snapshot: Option<ProvenanceSnapshot>,
+    profile: Option<ProfileReport>,
 }
 
-/// Encode a structural snapshot for the offline CLI. No input or parameter values are exported.
-pub fn export(graph: GraphInspection) -> Result<String, &'static str> {
-    validate(&graph)?;
-    encode(&Export {
-        version: VERSION,
-        graph,
-    })
+/// The single payload of a document, stored under its own field name.
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Body {
+    Graph(GraphInspection),
+    Snapshot(ProvenanceSnapshot),
+    Profile(ProfileReport),
+    Comparison(SnapshotComparison),
 }
 
-fn encode(document: &Export) -> Result<String, &'static str> {
-    let text = serde_json::to_string(document).map_err(|_| "cannot encode graph")?;
-    // Reserve one byte for the line terminator emitted by the CLI.
-    if text.len() >= MAX_BYTES {
-        return Err("graph export exceeds 1 MiB");
+impl Body {
+    fn parse(bytes: &[u8]) -> Result<Self, &'static str> {
+        if bytes.len() > MAX_BYTES {
+            return Err("document exceeds 16 MiB");
+        }
+        let document: Document = serde_json::from_slice(bytes).map_err(|_| "invalid document")?;
+        if document.version != VERSION {
+            return Err("unsupported document version");
+        }
+        let body = match (document.graph, document.snapshot, document.profile) {
+            (Some(_), None, None) if bytes.len() > MAX_GRAPH_BYTES => {
+                return Err("graph export exceeds 1 MiB");
+            }
+            (Some(graph), None, None) => Self::Graph(graph),
+            (None, Some(snapshot), None) => Self::Snapshot(snapshot),
+            (None, None, Some(profile)) => Self::Profile(profile),
+            _ => return Err("expected one graph, snapshot or profile"),
+        };
+        body.validate()?;
+        Ok(body)
     }
-    Ok(text)
+
+    fn validate(&self) -> Result<(), &'static str> {
+        match self {
+            Self::Graph(graph) => validate(graph),
+            Self::Snapshot(snapshot) => validate_snapshot(snapshot),
+            Self::Profile(profile) => validate_profile(profile),
+            Self::Comparison(_) => Ok(()),
+        }
+    }
+
+    fn encode(&self) -> Result<String, &'static str> {
+        #[derive(Serialize)]
+        struct Versioned<'a> {
+            version: u32,
+            #[serde(flatten)]
+            body: &'a Body,
+        }
+        let text = serde_json::to_string(&Versioned {
+            version: VERSION,
+            body: self,
+        })
+        .map_err(|_| "cannot encode document")?;
+        // Reserve one byte for the line terminator emitted by the CLI.
+        match self {
+            Self::Graph(_) if text.len() >= MAX_GRAPH_BYTES => Err("graph export exceeds 1 MiB"),
+            Self::Snapshot(_) | Self::Profile(_) if text.len() >= MAX_BYTES => {
+                Err("document exceeds 16 MiB")
+            }
+            _ => Ok(text),
+        }
+    }
+
+    /// The graph to show, with per-node records when there are any.
+    fn into_shown(self, target: Option<&str>) -> Result<Self, &'static str> {
+        match self {
+            Self::Graph(mut graph) => {
+                if let Some(target) = target {
+                    restrict(&mut graph, target)?;
+                }
+                Ok(Self::Graph(graph))
+            }
+            Self::Snapshot(mut snapshot) => {
+                if let Some(target) = target {
+                    restrict(&mut snapshot.graph, target)?;
+                    let kept: BTreeSet<_> = snapshot.graph.nodes.iter().map(|n| &n.id).collect();
+                    snapshot.nodes.retain(|id, _| kept.contains(id));
+                }
+                Ok(Self::Snapshot(snapshot))
+            }
+            Self::Profile(_) | Self::Comparison(_) => Err("expected a graph or a snapshot"),
+        }
+    }
+}
+
+fn export_body(body: &Body) -> Result<String, &'static str> {
+    body.validate()?;
+    body.encode()
+}
+
+/// Encode graph structure for the offline CLI. No input or parameter values are exported.
+pub fn export(graph: GraphInspection) -> Result<String, &'static str> {
+    export_body(&Body::Graph(graph))
+}
+
+/// Encode a provenance snapshot for the offline CLI. Values are present as digests only.
+pub fn export_snapshot(snapshot: ProvenanceSnapshot) -> Result<String, &'static str> {
+    export_body(&Body::Snapshot(snapshot))
+}
+
+/// Encode a profile for the offline CLI. It holds node names, counts and durations.
+pub fn export_profile(profile: ProfileReport) -> Result<String, &'static str> {
+    export_body(&Body::Profile(profile))
 }
 
 fn identifier(name: &str) -> Result<(), &'static str> {
@@ -172,95 +283,213 @@ fn restrict(graph: &mut GraphInspection, target: &str) -> Result<(), &'static st
     Ok(())
 }
 
-fn render(graph: &GraphInspection) -> String {
-    let profiles: BTreeMap<_, _> = graph
-        .definitions
-        .iter()
-        .filter_map(|def| Some((&def.kind, def.external_profile.as_ref()?)))
-        .collect();
-    let mut out = format!("Nodes: {}  Edges: {}", graph.node_count, graph.edge_count);
-    for node in &graph.nodes {
-        let _ = write!(out, "\n{:?}  ", node.id.as_str());
-        match &node.role {
-            NodeRoleSummary::Input { schema } => {
-                let _ = write!(out, "input {schema}");
-            }
-            NodeRoleSummary::Computation {
-                kind,
-                version,
-                output_schema,
-                ..
-            } => {
-                let _ = write!(out, "{kind}@{version} -> {output_schema}");
-                if let Some(profile) = profiles.get(kind) {
-                    let _ = write!(out, " [external: {profile}]");
+fn validate_snapshot(snapshot: &ProvenanceSnapshot) -> Result<(), &'static str> {
+    identifier(&snapshot.name)?;
+    validate(&snapshot.graph)?;
+    if snapshot.nodes.len() != snapshot.graph.nodes.len() {
+        return Err("snapshot records disagree with the graph");
+    }
+    // Nodes are in topological order, so every producer is checked before its consumers.
+    let mut usable = BTreeMap::new();
+    let mut upstream = BTreeMap::<_, Vec<_>>::new();
+    for edge in &snapshot.graph.edges {
+        upstream.entry(&edge.to).or_default().push(&edge.from);
+    }
+    for node in &snapshot.graph.nodes {
+        let is_usable = match (&node.role, snapshot.nodes.get(&node.id)) {
+            (NodeRoleSummary::Input { .. }, Some(NodeRecord::Input { state, artifact_id })) => {
+                if artifact_id.is_some() != (*state == InputStateKind::Available) {
+                    return Err("input state disagrees with its identity");
                 }
+                matches!(
+                    state,
+                    InputStateKind::Available | InputStateKind::IntentionallyAbsent
+                )
             }
-        }
+            (
+                NodeRoleSummary::Computation { parameter_keys, .. },
+                Some(NodeRecord::Computation { parameters, result }),
+            ) => {
+                let keys: BTreeSet<_> = parameter_keys.iter().collect();
+                if !parameters.keys().eq(keys) {
+                    return Err("snapshot parameters disagree with the graph");
+                }
+                let is_current = matches!(result, ResultRecord::Current { .. });
+                let mut sources = upstream.get(&node.id).into_iter().flatten();
+                if is_current && !sources.all(|id| usable.get(id) == Some(&true)) {
+                    return Err("current result depends on unusable evidence");
+                }
+                is_current
+            }
+            _ => return Err("snapshot records disagree with the graph"),
+        };
+        usable.insert(&node.id, is_usable);
     }
-    for edge in &graph.edges {
-        let _ = write!(
-            out,
-            "\n{:?} -> {:?}.{:?}",
-            edge.from.as_str(),
-            edge.to.as_str(),
-            edge.port.as_str()
-        );
-    }
-    out
+    Ok(())
 }
 
-/// Validate a bounded v1 document and optionally restrict it to a target's dependency closure.
+fn validate_profile(profile: &ProfileReport) -> Result<(), &'static str> {
+    let mut seen = BTreeSet::new();
+    for node in &profile.nodes {
+        identifier(node.node.as_str())?;
+        identifier(node.kind.as_str())?;
+        let runs = node.runs();
+        if !seen.insert(&node.node)
+            || node.previews > runs
+            || node.speculative > runs
+            || node.run_max_ns > node.run_total_ns
+            || node.queued_max_ns > node.queued_total_ns
+            || (runs == 0 && (node.run_total_ns, node.queued_total_ns) != (0, 0))
+        {
+            return Err("inconsistent profile");
+        }
+    }
+    Ok(())
+}
+
+/// Check a graph or snapshot document and optionally restrict it to a target's dependency
+/// closure. Returns text, or another document when `json` is set.
 pub fn inspect(bytes: &[u8], target: Option<&str>, json: bool) -> Result<String, &'static str> {
-    if bytes.len() > MAX_BYTES {
-        return Err("graph export exceeds 1 MiB");
-    }
-    let mut document: Export =
-        serde_json::from_slice(bytes).map_err(|_| "invalid graph document")?;
-    if document.version != VERSION {
-        return Err("unsupported graph version");
-    }
-    validate(&document.graph)?;
-    if let Some(target) = target {
-        restrict(&mut document.graph, target)?;
-    }
-    if json {
-        encode(&document)
-    } else {
-        Ok(render(&document.graph))
+    let body = Body::parse(bytes)?.into_shown(target)?;
+    match &body {
+        _ if json => body.encode(),
+        Body::Snapshot(snapshot) => Ok(text::graph(&snapshot.graph, Some(snapshot))),
+        Body::Graph(graph) => Ok(text::graph(graph, None)),
+        Body::Profile(_) | Body::Comparison(_) => Err("expected a graph or a snapshot"),
     }
 }
 
-/// Shared command for the native binary and the installed Python console script.
-pub fn run(args: Vec<String>) -> Result<String, &'static str> {
-    let mut args = args.into_iter();
-    match args.next().as_deref() {
-        Some("--help" | "-h") => return Ok(USAGE.to_owned()),
-        Some("inspect") => (),
-        _ => return Err(USAGE),
+/// Render a graph or snapshot document as one self-contained HTML page.
+///
+/// The page loads nothing and sends nothing. `profile` adds run counts and timings and has to
+/// come from the same graph.
+pub fn view(
+    bytes: &[u8],
+    profile: Option<&[u8]>,
+    target: Option<&str>,
+) -> Result<String, &'static str> {
+    #[derive(Serialize)]
+    struct Page {
+        #[serde(flatten)]
+        shown: Body,
+        profile: Option<ProfileReport>,
     }
-    let file = args.next().ok_or(USAGE)?;
-    if matches!(file.as_str(), "-h" | "--help") {
-        return Ok(USAGE.to_owned());
-    }
-    let mut target = None;
-    let mut json = false;
-    while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--json" if !json => json = true,
-            "--target" if target.is_none() => target = Some(args.next().ok_or(USAGE)?),
-            _ => return Err(USAGE),
+    let shown = Body::parse(bytes)?;
+    let mut profile = match profile.map(Body::parse).transpose()? {
+        None => None,
+        Some(Body::Profile(profile)) => Some(profile),
+        Some(_) => return Err("expected a profile"),
+    };
+    if let Some(profile) = &profile {
+        let kinds = computation_kinds(&shown);
+        if !(profile.nodes.iter()).all(|node| kinds.get(&node.node) == Some(&&node.kind)) {
+            return Err("profile does not match the graph");
         }
     }
+    let shown = shown.into_shown(target)?;
+    if let Some(profile) = &mut profile {
+        let kinds = computation_kinds(&shown);
+        profile.nodes.retain(|node| kinds.contains_key(&node.node));
+    }
+    let data = serde_json::to_string(&Page { shown, profile })
+        .map_err(|_| "cannot encode document")?
+        // `<` appears only inside strings. Escaping it keeps data from closing the script tag.
+        .replace('<', "\\u003c");
+    Ok(VIEWER.replacen(VIEWER_DATA, &data, 1))
+}
+
+fn computation_kinds(body: &Body) -> BTreeMap<&NodeId, &tokeiflow::ComputationKind> {
+    let graph = match body {
+        Body::Graph(graph) => graph,
+        Body::Snapshot(snapshot) => &snapshot.graph,
+        Body::Profile(_) | Body::Comparison(_) => return BTreeMap::new(),
+    };
+    (graph.nodes.iter())
+        .filter_map(|node| match &node.role {
+            NodeRoleSummary::Computation { kind, .. } => Some((&node.id, kind)),
+            NodeRoleSummary::Input { .. } => None,
+        })
+        .collect()
+}
+
+/// Explain what changed between two snapshot documents, as text or as a JSON document.
+pub fn compare(before: &[u8], after: &[u8], json: bool) -> Result<String, &'static str> {
+    let (Body::Snapshot(before), Body::Snapshot(after)) =
+        (Body::parse(before)?, Body::parse(after)?)
+    else {
+        return Err("expected two snapshots");
+    };
+    let comparison = before.compare(&after);
+    if json {
+        Body::Comparison(comparison).encode()
+    } else {
+        Ok(text::comparison(&comparison))
+    }
+}
+
+/// Render a profile document as a table, slowest computation first.
+pub fn profile(bytes: &[u8]) -> Result<String, &'static str> {
+    match Body::parse(bytes)? {
+        Body::Profile(profile) => Ok(text::profile(profile)),
+        _ => Err("expected a profile"),
+    }
+}
+
+fn read(file: &str) -> Result<Vec<u8>, &'static str> {
     let reader: Box<dyn Read> = if file == "-" {
         Box::new(io::stdin())
     } else {
-        Box::new(File::open(file).map_err(|_| "cannot open graph file")?)
+        Box::new(File::open(file).map_err(|_| "cannot open file")?)
     };
     let mut bytes = Vec::new();
     reader
         .take(MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
-        .map_err(|_| "cannot read graph")?;
-    inspect(&bytes, target.as_deref(), json)
+        .map_err(|_| "cannot read file")?;
+    Ok(bytes)
+}
+
+/// Shared command for the native binary and the installed Python console script.
+pub fn run(args: Vec<String>) -> Result<String, &'static str> {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.as_str(), "--help" | "-h"))
+    {
+        return Ok(USAGE.to_owned());
+    }
+    let mut args = args.into_iter();
+    let command = args.next().ok_or(USAGE)?;
+    let (mut files, mut target, mut profile_file) = (Vec::new(), None, None);
+    let (mut json, mut html) = (false, false);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" if !json => json = true,
+            "--html" if !html => html = true,
+            "--target" if target.is_none() => target = Some(args.next().ok_or(USAGE)?),
+            "--profile" if profile_file.is_none() => {
+                profile_file = Some(args.next().ok_or(USAGE)?);
+            }
+            option if option.starts_with("--") => return Err(USAGE),
+            _ => files.push(arg),
+        }
+    }
+    let all = files.iter().chain(&profile_file);
+    if all.filter(|file| *file == "-").count() > 1 {
+        return Err("only one file can be read from stdin");
+    }
+    let inspecting = command == "inspect";
+    if (!inspecting && (target.is_some() || html)) || (json && html) {
+        return Err(USAGE);
+    }
+    match (command.as_str(), files.as_slice(), profile_file) {
+        ("inspect", [file], profile) if html => view(
+            &read(file)?,
+            profile.map(|file| read(&file)).transpose()?.as_deref(),
+            target.as_deref(),
+        ),
+        ("inspect", [file], None) => inspect(&read(file)?, target.as_deref(), json),
+        ("compare", [before, after], None) => compare(&read(before)?, &read(after)?, json),
+        ("profile", [file], None) if !json => profile(&read(file)?),
+        _ => Err(USAGE),
+    }
 }
