@@ -1,9 +1,13 @@
 [package]
 name = "tokeiflow-python"
-description = "Synchronous Python adapter for TokeiFlow"
+description = "Synchronous and asyncio-compatible Python bindings for TokeiFlow"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 publish.workspace = true
 
 [lib]

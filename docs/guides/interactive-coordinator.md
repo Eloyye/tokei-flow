@@ -1,8 +1,8 @@
-# M3 · Interactive coordinator, previews, and two-stage trial
+# Interactive Coordinator & Previews
 
-[Roadmap](../roadmap.md) · [M3 findings](M3-findings.md) · [RFC 0001](../rfcs/0001-tokeiflow.md) · [M2 Python guide](M2-python.md) · [M1 core design](M1-core.md)
+[Documentation index](../README.md) · [Roadmap](../roadmap.md) · [M3 findings](../history/milestones/M3-findings.md) · [Python guide](python.md) · [Core engine](../architecture/core-engine.md)
 
-**M3 completes the first usable TokeiFlow MVP.** It adds a single authoritative interactive `Coordinator` on top of the M1 evaluator and M2 Python boundary with concurrent host workers, reactive subscriptions, sync and async requests, bounded work sharing, generation-checked publication authority, opt-in provisional previews, strict read isolation, bounded automatic and explicit retry semantics, all five execution policies, and a four-step two-stage integration trial.
+The interactive `Coordinator` builds on the synchronous core evaluator and Python boundary to provide concurrent host workers, reactive subscriptions, sync and `asyncio` requests, bounded work sharing, generation-checked publication authority, opt-in provisional previews, strict read isolation, bounded automatic and explicit retry semantics, and all five execution policies.
 
 ---
 

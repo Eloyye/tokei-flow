@@ -1,6 +1,9 @@
 # M3 findings · Verification, benchmarks, trial comparison, and release readiness
 
-30 December 2026 · [M3 guide](M3-interactive.md) · [Roadmap](../roadmap.md) · [Verification strategy](../verification/strategy.md) · [M0 findings](M0-findings.md) · [M1 findings](M1-findings.md)
+30 December 2026 · [Historical records](../README.md) · [Interactive coordinator guide](../../guides/interactive-coordinator.md) · [Roadmap](../../roadmap.md) · [Verification strategy](../../verification/strategy.md) · [M0 findings](M0-findings.md) · [M1 findings](M1-findings.md)
+
+> [!NOTE]
+> **Historical record.** Point-in-time verification packet recorded at M3 MVP completion. Milestones M4–M8 have since been implemented and MIT licensing has been adopted for `v0.1.0`.
 
 **Summary.** M3 delivers the interactive MVP: a single authoritative safe-Rust (`unsafe_code = "forbid"`) `Coordinator` with concurrent host workers, reactive subscriptions, sync and async Rust/Python interfaces, generation-guarded publication authority, separate bounded provisional previews, bounded retry/backoff, all five execution policies, and a four-step two-stage integration trial. Zero new third-party Rust dependencies were added (`Cargo.lock` unchanged). All 9 Kani proof harnesses (5 M1 + 4 M3), 8 targeted M3 correctness mutations, 1,024-case differential property testing, shared Rust/Python conformance (`incremental-v1.json` + `interactive-v1.json`), isolated Python release wheel checks, and M3 latency benchmarks pass on Linux x86-64.
 

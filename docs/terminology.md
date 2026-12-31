@@ -1,6 +1,6 @@
 # TokeiFlow glossary
 
-[Documentation index](../README.md) · [Computation contract](rfcs/0001-tokeiflow.md#4-computation-and-validity-contract)
+[Documentation index](README.md) · [RFC 0001 computation contract](history/rfcs/0001-tokeiflow.md#4-computation-and-validity-contract)
 
 ## Graph and execution
 

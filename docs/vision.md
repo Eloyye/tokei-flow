@@ -1,6 +1,6 @@
 # Product vision
 
-[Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md)
+[Documentation index](README.md) · [RFC 0001](history/rfcs/0001-tokeiflow.md)
 
 ## One edit, two different consequences
 
@@ -21,7 +21,7 @@ TokeiFlow gives the application a common way to make those decisions. The algori
 
 ## Why a separate library
 
-The initial consumer already solves pieces of the problem well. Its flight and event stages make different choices about repeated preview requests. The [baseline evidence](milestones/M0-validation.md#starting-evidence) gives us a small, reproducible case for testing a shared solution. The larger maintenance benefit remains a hypothesis.
+The initial consumer already solves pieces of the problem well. Its flight and event stages make different choices about repeated preview requests. The [baseline evidence](history/milestones/M0-validation.md#starting-evidence) gives us a small, reproducible case for testing a shared solution. The larger maintenance benefit remains a hypothesis.
 
 The product should support arbitrary computations in video workflows, including geometry, statistics and match-wide solvers. Frame reuse is a specialization. Pickleball rules, annotation history and the meaning of individual model outputs stay with the application.
 
@@ -35,4 +35,4 @@ The product should support arbitrary computations in video workflows, including 
 
 The project can succeed with zero GPU savings. A faster planner alone would be weak evidence of success if the application became harder to maintain. Rust was chosen for performance potential, strong correctness guarantees and long-term engineering quality. Those goals still require measurement.
 
-The first adoption decision comes after the [two-stage MVP](roadmap.md#m3-interactive-mvp). Broader storage, video optimization and remote execution work depend on what that trial shows.
+All eight planned capability milestones (M0–M8) are implemented in `v0.1.0`; see the [roadmap](roadmap.md) for adoption status and post-0.1 goals.

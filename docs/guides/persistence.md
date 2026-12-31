@@ -1,6 +1,6 @@
-# M4 · Durable result storage
+# Durable Result Storage
 
-[Roadmap](../roadmap.md) · [Storage API](../../crates/tokeiflow/src/storage/mod.rs) · [Recovery tests](../../crates/tokeiflow/tests/persistence.rs) · [Python tests](../../python/tests/test_storage.py)
+[Documentation index](../README.md) · [Roadmap](../roadmap.md) · [Storage API](../../crates/tokeiflow/src/storage/mod.rs) · [Recovery tests](../../crates/tokeiflow/tests/persistence.rs) · [Python tests](../../python/tests/test_storage.py)
 
 ## Choose a policy
 

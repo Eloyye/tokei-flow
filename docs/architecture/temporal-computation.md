@@ -1,8 +1,8 @@
 # Temporal computation and reuse
 
-[Return to RFC 0001](../rfcs/0001-tokeiflow.md) · [Acceptance cases A01–A05](../verification/strategy.md#acceptance-matrix)
+[Documentation index](../README.md) · [RFC 0001](../history/rfcs/0001-tokeiflow.md) · [Acceptance cases A01–A05](../verification/strategy.md#acceptance-matrix)
 
-**[Implemented in M5](../milestones/M5-temporal.md).** The examples below are synthetic contracts shared by the Rust and Python suites. Real adapters start with exact compatible segments.
+**[Temporal planning guide](../guides/temporal.md).** The examples below are synthetic contracts shared by the Rust and Python suites. Real adapters start with exact compatible segments.
 
 ## Sampling policy
 

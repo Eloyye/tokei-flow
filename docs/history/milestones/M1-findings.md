@@ -1,8 +1,11 @@
 # M1 findings · Verification, benchmarks, and M2 readiness
 
-29 December 2026 · [M1 architecture](M1-core.md) · [Roadmap](../roadmap.md) · [Verification strategy](../verification/strategy.md) · [ADR 0001](../decisions/0001-m0-engine.md)
+29 December 2026 · [Historical records](../README.md) · [Core engine architecture](../../architecture/core-engine.md) · [Roadmap](../../roadmap.md) · [Verification strategy](../../verification/strategy.md) · [ADR 0001](../decisions/0001-m0-engine.md)
 
-**Summary.** M1 delivers the standalone, safe-Rust (`unsafe_code = "forbid"`) incremental computation core in [`crates/tokeiflow`](../../crates/tokeiflow/Cargo.toml). All 7 acceptance scenarios (A–G), the M0 13-step trace replay, 1,024 randomized differential DAG/edit traces against an independent clean-run oracle, 5 Kani formal verification proof harnesses, and 10 targeted correctness mutations pass on Linux x86-64.
+> [!NOTE]
+> **Historical record.** Point-in-time verification packet recorded at M1 completion (before M2 began). All milestones M0–M8 are now implemented in `v0.1.0`.
+
+**Summary.** M1 delivers the standalone, safe-Rust (`unsafe_code = "forbid"`) incremental computation core in [`crates/tokeiflow`](../../../crates/tokeiflow/Cargo.toml). All 7 acceptance scenarios (A–G), the M0 13-step trace replay, 1,024 randomized differential DAG/edit traces against an independent clean-run oracle, 5 Kani formal verification proof harnesses, and 10 targeted correctness mutations pass on Linux x86-64.
 
 M2 has not begun. No production Python bindings, persistence layer, async runtime, or `pb-tokei` modifications were introduced.
 

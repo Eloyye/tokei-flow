@@ -1,15 +1,18 @@
 # RFC 0001 · Incremental computation for interactive video analysis
 
+> [!NOTE]
+> **Historical specification.** This RFC preserves the pre-implementation proposal (revision 0.2) that guided TokeiFlow M0–M8. All eight milestones are now implemented in `v0.1.0` under the MIT License; see the [Documentation index](../../README.md) and [Core engine architecture](../../architecture/core-engine.md) for current guides.
+
 | Field | Value |
 |---|---|
 | Project | TokeiFlow |
 | Revision | 0.2 · 29 December 2026 · revised after the product interview |
-| Status | Pre-implementation proposal. Product direction agreed. Engine selection and performance budgets remain open. |
+| Status | Implemented through M8 (`v0.1.0`); archived as historical specification |
 | Audience | Application maintainers, algorithm developers, implementers and reviewers |
 | Reference consumer | [pb-tokei at 9bffe4e](https://github.com/Eloyye/pb-tokei/tree/9bffe4eb2aaa1013cdf8fa5ff2b5d1711e57ca00) |
 | First investigation | [M0 · establish the baseline and compare architectures](../milestones/M0-validation.md) |
 | First usable release | M3 · embedded Rust manager with a first-class Python interface and a two-stage integration trial |
-| Distribution | Independent project. Experimental package after the MVP, subject to an explicit release and licensing decision. |
+| Distribution | Independent open-source project under the MIT License (`v0.1.0`). |
 
 **Guide** · [Scope](#1-decision-and-scope) · [Worked edit](#2-a-worked-edit) · [Architecture](#3-architecture-and-ownership) · [Validity](#4-computation-and-validity-contract) · [Publication](#5-identity-and-result-publication) · [Interfaces](#6-public-interfaces) · [Safeguards](#7-deferred-capabilities-and-safeguards) · [Open decisions](#8-adoption-and-open-decisions)
 
@@ -27,7 +30,7 @@ Build an embeddable computation manager for interactive video analysis. A develo
 | Native Python integration depends on a later decision | Python is the first supported binding. Rust remains usable independently. |
 | A specific store and remote workflow shape the implementation | The application can supply adapters. A default store comes later. The host retains control over remote operations. |
 | Early verification centers on frame arithmetic | Clean-run equivalence, result freshness and safe publication take priority. Frame proofs follow the temporal module. |
-| A standalone implementation prompt defines the first backlog | The [roadmap](../roadmap.md) and [M0 brief](../milestones/M0-validation.md) replace the earlier handoff. |
+| A standalone implementation prompt defines the first backlog | The [roadmap](../../roadmap.md) and [M0 brief](../milestones/M0-validation.md) replace the earlier handoff. |
 
 The [decision register](../decisions.md) records the interview. Within this RFC **Required** means a confirmed obligation when its milestone ships. **Proposed** identifies a replaceable design choice. **Experimental** requires evidence before adoption. **Deferred** identifies accepted work outside the MVP. **Excluded** defines a product boundary. Later milestones are conditional.
 
@@ -35,7 +38,7 @@ The [decision register](../decisions.md) records the interview. Within this RFC 
 
 A final result must agree with independent clean evaluation under its declared equivalence contract. A previous answer can be useful during an edit only when its status and actual inputs remain visible. A conservative miss costs time. A false hit can silently corrupt analysis. Missing evidence therefore blocks reuse.
 
-The main adoption measures are developer effort, correctness and time to useful feedback. The project remains worthwhile if it improves these without reducing GPU bills. The [verification strategy](../verification/strategy.md) separates correctness gates from provisional performance budgets.
+The main adoption measures are developer effort, correctness and time to useful feedback. The project remains worthwhile if it improves these without reducing GPU bills. The [verification strategy](../../verification/strategy.md) separates correctness gates from provisional performance budgets.
 
 **Excluded** are ownership of annotations and undo history, sports rules, video decoding, model implementation, cloud credentials, pricing, cluster scheduling and full experiment management. No always-on service, private data or pb-tokei dependency is required to use the core.
 
@@ -197,7 +200,7 @@ The CLI supports offline planning, explanation, graph export, benchmarking and d
 
 **Storage · M4.** Support disabled, memory, persistent and combined caching per computation. Offer host adapters and a default store. Immutable files plus a transactional metadata index are proposed. Stage and validate payloads, install before committing references, and reconcile interruptions at both boundaries. Reject unsafe paths and unsupported schemas. Missing or corrupt results become explained misses. Quarantine disputed data. Apply byte budgets and recency-based eviction while protecting leases, pins and required dependencies. Report pressure if protected data exceeds budget.
 
-**Video · M5.** Separate reuse boundaries from editorial segments. Support segment-relative and globally aligned sampling. Retain exact-segment behavior until a real profile establishes equivalence and a worker can execute the proposed work. See [temporal examples and acceptance cases](../architecture/temporal-computation.md).
+**Video · M5.** Separate reuse boundaries from editorial segments. Support segment-relative and globally aligned sampling. Retain exact-segment behavior until a real profile establishes equivalence and a worker can execute the proposed work. See [temporal examples and acceptance cases](../../architecture/temporal-computation.md).
 
 **External execution · M7.** An adapter can offer estimates for time, bytes, resources and cost. The host controls credentials, pricing, limits and consent. Bind authorization to an immutable proposal. Recheck current evidence, expiry, scope and backend before dispatch. Changed work requires a fresh plan and approval. A query, retry or prefetch cannot silently authorize paid work.
 
@@ -207,7 +210,7 @@ One owner persists each remote obligation separately from disposable caches. Pre
 
 ## 8. Adoption and open decisions
 
-M0–M3 are the initial direction. The [roadmap](../roadmap.md) defines evidence for continuing, revising or stopping at every milestone. The [verification strategy](../verification/strategy.md) governs acceptance. Use [critical-module coverage targets](../verification/strategy.md#coverage-policy) to find gaps, then test observable behavior and challenge those tests with targeted mutations. Refactoring a correct implementation should leave the behavioral suite useful.
+M0–M3 are the initial direction. The [roadmap](../../roadmap.md) defines evidence for continuing, revising or stopping at every milestone. The [verification strategy](../../verification/strategy.md) governs acceptance. Use [critical-module coverage targets](../../verification/strategy.md#coverage-policy) to find gaps, then test observable behavior and challenge those tests with targeted mutations. Refactoring a correct implementation should leave the behavioral suite useful.
 
 | Open question | Resolution |
 |---|---|
@@ -216,6 +219,6 @@ M0–M3 are the initial direction. The [roadmap](../roadmap.md) defines evidence
 | Does the shared manager reduce maintenance work? | Compare adapter burden and duplicated responsibilities across flights and events at M3 |
 | Which store and retention semantics are appropriate? | M4 adapter and recovery experiments, including retention versus guaranteed replay |
 | Can real observations move across segment boundaries? | M5 model, batch, offset, context and downstream parity trials |
-| Which licenses, maintainers and compatibility commitments apply? | Record before external distribution. Revisit stable support after real adoption. |
+| Which licenses, maintainers and compatibility commitments apply? | Resolved for `v0.1.0` under the MIT License; revisit 1.0 stability after real adoption. |
 
-The [glossary](../terminology.md) defines the terms used throughout this proposal. Revision 0.2 records design decisions and experiments to run. It makes no claim of a working TokeiFlow implementation or production performance.
+The [glossary](../../terminology.md) defines the terms used throughout this proposal. Revision 0.2 records design decisions and experiments to run. It makes no claim of a working TokeiFlow implementation or production performance.

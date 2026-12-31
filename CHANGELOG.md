@@ -1,0 +1,41 @@
+# Changelog
+
+All notable changes to this project will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
+
+## [0.1.0] - 2026-12-30
+
+Initial pre-1.0 open-source release under the MIT License, delivering all eight planned capability milestones (M0–M8).
+
+### Added
+
+- **Core incremental computation engine (`tokeiflow`):**
+  - Explicit typed computation definitions (`ComputationDefinition`), semantic versions, required/optional ports, schemas, scopes, caching policies, parameters, and equivalence contracts.
+  - Validated `petgraph`-backed `DependencyGraph` and `GraphBuilder` with deterministic topological ordering and cycle diagnostics.
+  - Domain-separated BLAKE3 canonical identities (`ComputationKey`, `ArtifactId`, `PlanId`), exact IEEE-754 floating-point hashing (rejecting `NaN`), explicit versioned canonicalizers, and automatic conflict quarantine.
+  - Four-state `InputState` (`Available`, `IntentionallyAbsent`, `Unavailable`, `Failed`), side-effect-free `Engine::plan`, demand-driven `Engine::evaluate`, change pruning on equivalent intermediate outputs, historical undo reuse, and structured explanations.
+- **Python bindings (`tokeiflow-python` / `python/tokeiflow`):**
+  - PyO3 + maturin native extension with zero third-party Python runtime dependencies and PEP 561 type stubs (`py.typed`, `_native.pyi`).
+  - Explicit registration (`GraphBuilder.register`) and optional decorator (`@graph.computation`), inline value snapshotting, `ExternalRef` digest handles, structured exception hierarchy, and shared cross-language conformance suites.
+- **Interactive coordinator & provisional previews:**
+  - Single authoritative `Coordinator` with pluggable `ExecutionAdapter` (`ThreadPoolExecutor`, `ManualExecutor`) and `Clock` (`SystemClock`, `ManualClock`).
+  - Concurrent host workers, reactive subscriptions, synchronous and `std::future::Future` / Python `asyncio` request handles, bounded work coalescing, cooperative cancellation and `CompleteForReuse` supersession, session-epoch + generation publication guards, isolated LRU `PreviewCache` with strict read isolation, bounded retry policies, five execution policies (`Immediate`, `OnDemand`, `Manual`, `LatestOnly`, `Debounced`), and non-mutating `verify_clean`.
+- **Durable result storage (`storage` feature):**
+  - Per-computation `Persistent` and `Combined` cache policies, pluggable `StorageAdapter` trait, local atomic Unix file store, validated restart reuse, memory and durable byte budgets, pins, leases, eviction, conflict persistence, and crash recovery.
+- **Temporal planning & assembly:**
+  - `TemporalIndex` separating logical frame coverage from executable worker work across `Segment`, `Stateful`, `Independent`, `Window`, `Range`, and `Global` dependency profiles, worker capability modes, conflict resolution, pre-dispatch rechecking, and ordered manifest assembly.
+- **Advanced interactive scheduling:**
+  - Configurable named execution pools (`PoolConfig`, `PoolId`), dynamic 4-level priorities (`Background`, `Normal`, `High`, `Critical`) with upstream priority inheritance and starvation-free dispatch aging, isolated `TransientScope` scrubbing previews with explicit `commit`/`discard` and zero durable storage writes, and opt-in bounded speculative prefetch.
+- **Authorized external execution:**
+  - `ExternalCoordinator` separating side-effect-free proposals and cost/resource estimates from single-use host approvals, durable `JournalAdapter` / `FileJournal` submission recording before backend dispatch, and restart reconciliation without duplicate jobs (verified with simulated fault-injecting providers).
+- **Offline developer tooling (`tokeiflow-inspect` & `tokeiflow` CLI):**
+  - Named provenance snapshots (`ProvenanceSnapshot`), cross-run `compare` diffs with direct change causes, opt-in per-node `ProfileReport` execution/queue/reuse metrics, and a self-contained offline `--html` interactive graph viewer.
+- **Open-source licensing & documentation:**
+  - MIT License, reorganized product guides and architecture docs (`docs/`), archived RFC/ADR/milestone history (`docs/history/`), crate-level READMEs, and community guidelines (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `SECURITY.md`).
+
+[Unreleased]: https://github.com/Eloyye/tokei-flow/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Eloyye/tokei-flow/releases/tag/v0.1.0
