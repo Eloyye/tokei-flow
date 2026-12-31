@@ -1621,6 +1621,31 @@ mod file_journal {
     }
 
     #[test]
+    fn journal_rejects_invalid_updates_and_recovers_after_failed_replace() -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let coord = Coordinator::new(graph("project", 1)?)?;
+        submit(&open(&root, &Sim::new())?, &coord)?;
+        let journal = FileJournal::open(&root)?;
+        let original = journal.load()?;
+        let mut bad = original[0].clone();
+        bad.approval_reference.clear();
+        assert!(journal.commit(&[bad], &[]).is_err());
+        let mut duplicate = original[0].clone();
+        duplicate.submission = SubmissionId::from_digest(tokeiflow::Digest::from_bytes([7; 32]));
+        assert!(journal.commit(&[duplicate], &[]).is_err());
+
+        let pending = root.join(".tokeiflow-journal/pending");
+        fs::write(&pending, b"busy")?;
+        assert!(journal.commit(&[], &[original[0].submission]).is_err());
+        fs::remove_file(pending)?;
+        assert_eq!(journal.load()?, original);
+        drop(journal);
+        assert_eq!(FileJournal::open(&root)?.load()?, original);
+        Ok(())
+    }
+
+    #[test]
     fn damaged_journals_fail_to_open_and_are_never_reset() -> TestResult {
         let temp = tempfile::tempdir()?;
         let root = temp.path().canonicalize()?;
