@@ -13,7 +13,7 @@ The library itself is unchanged from 0.1.0.
 
 ### Added
 
-- Prebuilt Python wheels and a source distribution on each GitHub Release, with `SHA256SUMS`. The wheels cover CPython 3.10 to 3.15 on Linux (glibc 2.28+) and macOS, for x86-64 and arm64, and each is tested installed before it is published.
+- Prebuilt Python wheels and a source distribution on each GitHub Release, with `SHA256SUMS`. The wheels cover CPython 3.10 to 3.15 on Linux (glibc 2.28+, x86-64 and arm64) and macOS (arm64), and each is tested installed before it is published.
 
 ## [0.1.0] - 2026-12-30
 

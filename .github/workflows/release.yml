@@ -5,7 +5,6 @@ name: Release
 on:
   push:
     tags: ["v*"]
-    branches: ["claude/happy-hopper-tyvmdk"]  # Temporary: tests this workflow before a release.
   pull_request:
     paths:
       - .github/workflows/release.yml
@@ -36,7 +35,6 @@ jobs:
           - { os: ubuntu-latest, target: x86_64-unknown-linux-gnu }
           - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu }
           - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: macos-15-intel, target: x86_64-apple-darwin }
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -105,8 +103,12 @@ jobs:
 
       - name: Check that the tag names this version
         run: |
+          version="${GITHUB_REF_NAME#v}"
           for file in dist/*; do
-            [[ "$file" == "dist/tokeiflow-${GITHUB_REF_NAME#v}"[-.]* ]] || { echo "$file is not $GITHUB_REF_NAME"; exit 1; }
+            case "$file" in
+              "dist/tokeiflow-$version-"*.whl | "dist/tokeiflow-$version.tar.gz") ;;
+              *) echo "$file is not $GITHUB_REF_NAME"; exit 1 ;;
+            esac
           done
 
       - name: Publish with the changelog entry and checksums

@@ -49,13 +49,13 @@ Shared cross-language behavioral conformance fixtures live in [`fixtures/`](fixt
 
 - **Rust:** `1.88+` stable (Rust 2024 edition)
 - **Python:** `3.10+` GIL-enabled CPython (zero third-party Python runtime dependencies)
-- **Supported platforms (tested in CI):** Linux x86-64 and macOS arm64. [Releases](https://github.com/Eloyye/tokei-flow/releases) also have tested wheels for Linux arm64 and macOS x86-64 (Windows support is deferred; see [Roadmap](docs/roadmap.md#post-01-goals))
+- **Supported platforms (tested in CI):** Linux x86-64 and macOS arm64. [Releases](https://github.com/Eloyye/tokei-flow/releases) also have tested wheels for Linux arm64 (Windows support is deferred; see [Roadmap](docs/roadmap.md#post-01-goals))
 
 ## Quick Start
 
 ### Python
 
-Each [release](https://github.com/Eloyye/tokei-flow/releases) has wheels for CPython 3.10 to 3.15 on Linux (glibc 2.28+) and macOS, which need no Rust. To build the package instead, install it into an isolated virtual environment from the repository root:
+Each [release](https://github.com/Eloyye/tokei-flow/releases) has wheels for CPython 3.10 to 3.15 on Linux (glibc 2.28+, x86-64 and arm64) and macOS (arm64), which need no Rust. To build the package instead, install it into an isolated virtual environment from the repository root:
 
 ```sh
 python3 -m venv .venv

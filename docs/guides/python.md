@@ -6,7 +6,7 @@ The `tokeiflow` Python package wraps the Rust core with both a synchronous `Engi
 
 ## Installation and verification
 
-Each [release](https://github.com/Eloyye/tokei-flow/releases) has wheels for conventional GIL-enabled CPython 3.10 to 3.15 on Linux and macOS, for x86-64 and arm64. They need no Rust, and `SHA256SUMS` lists their hashes. To depend on one, pin its URL:
+Each [release](https://github.com/Eloyye/tokei-flow/releases) has wheels for conventional GIL-enabled CPython 3.10 to 3.15 on Linux (x86-64 and arm64) and macOS (arm64). They need no Rust, and `SHA256SUMS` lists their hashes. To depend on one, pin its URL:
 
 ```toml
 # pyproject.toml, with uv
