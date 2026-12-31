@@ -1,5 +1,7 @@
 """Exercise installed entry points and offline graph validation."""
 
+import base64
+import hashlib
 import json
 import subprocess
 import sys
@@ -48,6 +50,21 @@ class OfflineInspection(TestCase):
             text=True,
         )
         self.assertIn('"A" -> "C"."x"', text)
+
+    def test_viewer_policy_matches_inline_assets(self):
+        graph = tf.GraphBuilder()
+        graph.add_input("A", int, 1)
+        page = subprocess.check_output(
+            [sys.executable, "-I", "-m", "tokeiflow", "inspect", "-", "--html"],
+            input=graph.build().export_graph(),
+            text=True,
+        )
+        policy = page.split('http-equiv="Content-Security-Policy" content="', 1)[1].split('"', 1)[0]
+        self.assertNotIn("'unsafe-inline'", policy)
+        for tag in ("style", "script"):
+            body = page.split(f"<{tag}>", 1)[1].split(f"</{tag}>", 1)[0]
+            digest = base64.b64encode(hashlib.sha256(body.encode()).digest()).decode()
+            self.assertIn(f"{tag}-src 'sha256-{digest}'", policy)
 
     def test_invalid_document_is_rejected_without_echoing_data(self):
         for data in [b"private-text", b"[" * 10000, b"x" * (2**20 + 1)]:

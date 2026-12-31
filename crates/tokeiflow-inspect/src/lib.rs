@@ -391,11 +391,26 @@ pub fn view(
         let kinds = computation_kinds(&shown);
         profile.nodes.retain(|node| kinds.contains_key(&node.node));
     }
-    let data = serde_json::to_string(&Page { shown, profile })
-        .map_err(|_| "cannot encode document")?
-        // `<` appears only inside strings. Escaping it keeps data from closing the script tag.
-        .replace('<', "\\u003c");
+    let json =
+        serde_json::to_string(&Page { shown, profile }).map_err(|_| "cannot encode document")?;
+    let data = escape_script_json(&json);
     Ok(VIEWER.replacen(VIEWER_DATA, &data, 1))
+}
+
+/// Escape characters that can close an HTML `<script>` element or break JS/HTML parsers.
+fn escape_script_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for ch in json.chars() {
+        match ch {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 fn computation_kinds(body: &Body) -> BTreeMap<&NodeId, &tokeiflow::ComputationKind> {

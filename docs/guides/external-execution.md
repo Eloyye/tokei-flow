@@ -125,6 +125,8 @@ Exactly one owner writes submission records. They are kept apart from result cac
 - **Your application** implements `JournalAdapter` (`load` and an atomic, durable `commit`). Choose this when the application already manages jobs, as pb-tokei does.
 - **`FileJournal`**, or a directory path in Python, keeps a private file in `.tokeiflow-journal`. It takes an exclusive lock, replaces the file atomically with a checksum, and refuses to open damaged data instead of forgetting jobs. It is limited to 32 MiB and rewritten on each change, so `forget` finished submissions. As with the result store, the path must not pass through symbolic links.
 
+Python host adapters must keep the JSON encoding of the full journal load within 32 MiB and each backend estimate within 1 MiB. Prune finished submissions before reaching this limit. Approval references must be nonblank, contain no control characters and fit in 512 UTF-8 bytes.
+
 Records contain identifiers, digests, phases, estimates and the approval reference. They contain no input values, results or provider messages. Do not put secrets or personal data in the approval reference.
 
 ## Cancellation, edits and workspace switches (Q50, A12, A15)
