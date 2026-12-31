@@ -5,6 +5,7 @@ name: Release
 on:
   push:
     tags: ["v*"]
+    branches: ["claude/happy-hopper-tyvmdk"]  # Temporary: tests this workflow before a release.
   pull_request:
     paths:
       - .github/workflows/release.yml
