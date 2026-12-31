@@ -68,14 +68,20 @@ const MAX_ESTIMATE_JSON_BYTES: usize = 1 << 20;
 
 /// Read metadata a host callback returned, bounded to `limit` bytes. Values never pass through JSON.
 fn parse<T: DeserializeOwned>(value: &Bound<'_, PyAny>, limit: usize) -> PyResult<T> {
-    let json = value.py().import("json")?.call_method1("dumps", (value,))?;
-    let data = json.extract::<&str>()?;
-    if data.len() > limit {
-        return Err(PyValueError::new_err(format!(
-            "external metadata exceeds {limit} bytes"
-        )));
+    // Stop encoding as soon as the budget is exhausted, before building a full JSON string.
+    let encoder = value.py().import("json")?.getattr("JSONEncoder")?.call0()?;
+    let mut data = String::new();
+    for chunk in encoder.call_method1("iterencode", (value,))?.try_iter()? {
+        let chunk = chunk?;
+        let text = chunk.extract::<&str>()?;
+        if text.len() > limit - data.len() {
+            return Err(PyValueError::new_err(format!(
+                "external metadata exceeds {limit} bytes"
+            )));
+        }
+        data.push_str(text);
     }
-    serde_json::from_str(data).map_err(|e| PyValueError::new_err(e.to_string()))
+    serde_json::from_str(&data).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 /// Weak access to the Python object that owns every host callback.

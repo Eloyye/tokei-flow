@@ -325,7 +325,7 @@ class ExternalTests(TestCase):
                     )
 
             bounded = start(DictJournal(), HugeEstimateProvider())
-            with self.assertRaises(tf.ExternalError):
+            with self.assertRaisesRegex(tf.ExternalError, "external metadata exceeds"):
                 bounded.propose(coord, "track", "sim")
 
             # Failed backend registration must not leave stale entries or overwrite existing ones.
@@ -335,6 +335,15 @@ class ExternalTests(TestCase):
             with self.assertRaises(tf.ExternalError):
                 external.register_backend("sim", Provider())
             self.assertIs(external._host.backends["sim"]._backend, provider)
+
+    def test_host_journal_encoding_stops_at_budget(self):
+        class OversizedJournal(DictJournal):
+            def load(self):
+                # The encoder must stop before reaching the non-serializable sentinel.
+                return [{"padding": "x" * 65536}] * 513 + [object()]
+
+        with self.assertRaisesRegex(tf.ExternalError, "external metadata exceeds"):
+            start(OversizedJournal(), Provider())
 
     def test_cancellation_and_workspace_switches(self):
         provider = Provider()

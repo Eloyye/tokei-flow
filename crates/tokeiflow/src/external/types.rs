@@ -17,12 +17,11 @@ use crate::input::FailureInfo;
 use crate::policy::SupersessionPolicy;
 use crate::value::{CanonicalEncoder, ValueEnvelope, ValueSchema};
 
+use super::MAX_REFERENCE_BYTES;
 use crate::decision::DispatchAuthDecision;
 
 /// Longest failure code kept in the journal.
 const MAX_CODE_BYTES: usize = 128;
-/// Longest approval reference kept in the journal.
-const MAX_REFERENCE_BYTES: usize = 512;
 /// Most named resource estimates accepted for one item.
 const MAX_RESOURCES: usize = 64;
 

@@ -73,12 +73,13 @@ fn apply(
 #[derive(Debug)]
 pub struct FileJournal {
     files: crate::storage::file::Files,
-    records: Mutex<BTreeMap<SubmissionId, ObligationRecord>>,
+    // A failed replace may already have renamed the file. Reload before the next access.
+    records: Mutex<Option<BTreeMap<SubmissionId, ObligationRecord>>>,
 }
 
 #[cfg(all(feature = "storage", unix))]
 mod file {
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::io;
     use std::path::Path;
     use std::sync::{Mutex, PoisonError};
@@ -121,38 +122,58 @@ mod file {
         pub fn open(root: impl AsRef<Path>) -> io::Result<Self> {
             let files = Files::open(root.as_ref(), ".tokeiflow-journal")?;
             files.discard_staging()?;
-            let mut records = BTreeMap::new();
-            for record in files
-                .load(NAME, MAX_JOURNAL)?
-                .as_deref()
-                .map(parse)
-                .transpose()?
-                .unwrap_or_default()
-            {
-                record
-                    .validate()
-                    .map_err(|_| invalid("journal contains an invalid record"))?;
-                if records.insert(record.submission, record).is_some() {
-                    return Err(invalid("journal repeats a submission"));
-                }
-            }
+            let records = Self::read_records(&files)?;
             Ok(Self {
                 files,
-                records: Mutex::new(records),
+                records: Mutex::new(Some(records)),
             })
         }
+
+        fn read_records(files: &Files) -> io::Result<BTreeMap<SubmissionId, ObligationRecord>> {
+            let mut records = BTreeMap::new();
+            if let Some(bytes) = files.load(NAME, MAX_JOURNAL)? {
+                for record in parse(&bytes)? {
+                    if records.insert(record.submission, record).is_some() {
+                        return Err(invalid("journal repeats a submission"));
+                    }
+                }
+            }
+            validate_snapshot(&records)?;
+            Ok(records)
+        }
+    }
+
+    fn validate_snapshot(records: &BTreeMap<SubmissionId, ObligationRecord>) -> io::Result<()> {
+        let mut sequences = BTreeSet::new();
+        for record in records.values() {
+            record
+                .validate()
+                .map_err(|_| invalid("journal contains an invalid record"))?;
+            if !sequences.insert(record.sequence) {
+                return Err(invalid("journal repeats a sequence"));
+            }
+        }
+        Ok(())
     }
 
     impl JournalAdapter for FileJournal {
         fn load(&self) -> io::Result<Vec<ObligationRecord>> {
-            let records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-            Ok(records.values().cloned().collect())
+            let mut records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
+            let current = match records.as_ref() {
+                Some(current) => current,
+                None => records.insert(Self::read_records(&self.files)?),
+            };
+            Ok(current.values().cloned().collect())
         }
 
         fn commit(&self, changed: &[ObligationRecord], removed: &[SubmissionId]) -> io::Result<()> {
             let mut records = self.records.lock().unwrap_or_else(PoisonError::into_inner);
-            let mut next = records.clone();
+            let mut next = match records.as_ref() {
+                Some(current) => current.clone(),
+                None => Self::read_records(&self.files)?,
+            };
             apply(&mut next, changed, removed);
+            validate_snapshot(&next)?;
             let body = serde_json::to_vec(&Body {
                 submissions: next.values().collect(),
             })?;
@@ -160,19 +181,9 @@ mod file {
             if bytes.len() as u64 > MAX_JOURNAL {
                 return Err(invalid("journal is full; forget finished submissions"));
             }
-            if let Err(err) = self.files.replace(NAME, &bytes) {
-                // The rename may have succeeded before a directory sync error. Reconcile the
-                // in-memory snapshot with disk so the next commit cannot drop persisted records.
-                if self
-                    .files
-                    .load(NAME, MAX_JOURNAL)
-                    .is_ok_and(|other| other.as_deref() == Some(bytes.as_slice()))
-                {
-                    *records = next;
-                }
-                return Err(err);
-            }
-            *records = next;
+            *records = None;
+            self.files.replace(NAME, &bytes)?;
+            *records = Some(next);
             Ok(())
         }
     }
