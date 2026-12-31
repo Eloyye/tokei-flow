@@ -1,6 +1,6 @@
 # Verification strategy
 
-[Documentation index](../../README.md) · [RFC 0001](../rfcs/0001-tokeiflow.md) · [M0 investigation](../milestones/M0-validation.md)
+[Documentation index](../README.md) · [RFC 0001](../history/rfcs/0001-tokeiflow.md) · [M0 investigation](../history/milestones/M0-validation.md)
 
 **Every current result must agree with independent clean evaluation** under the stage's declared equivalence contract. No false hit, missing required input, provisional export, unauthorized dispatch or superseded publication is acceptable in the test corpus. A safe miss can be a performance problem and should be explained.
 

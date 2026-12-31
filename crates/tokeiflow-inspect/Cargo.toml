@@ -1,9 +1,13 @@
 [package]
 name = "tokeiflow-inspect"
-description = "Offline graph inspection for TokeiFlow"
+description = "Offline graph, snapshot, and profile inspector and CLI for TokeiFlow"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
 publish.workspace = true
 
 [[bin]]

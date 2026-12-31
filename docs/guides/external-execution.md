@@ -1,8 +1,8 @@
-# M7 · Authorized external execution
+# Authorized External Execution
 
-[Roadmap](../roadmap.md) · [Rust module](../../crates/tokeiflow/src/external/mod.rs) · [Python module](../../python/tokeiflow/_external.py) · [Shared fixture](../../fixtures/external-v1.json) · [Acceptance matrix](../verification/strategy.md#acceptance-matrix)
+[Documentation index](../README.md) · [Roadmap](../roadmap.md) · [Rust module](../../crates/tokeiflow/src/external/mod.rs) · [Python module](../../python/tokeiflow/_external.py) · [Shared fixture](../../fixtures/external-v1.json) · [Acceptance matrix](../verification/strategy.md#acceptance-matrix)
 
-M7 lets a graph contain computations that only an external service can run, such as a remote GPU job that costs money. TokeiFlow describes the missing work, checks the host's approval, records every submission durably, and publishes verified results. The host keeps its credentials, prices, spending limits and consent.
+TokeiFlow supports graph computations that only an external service can run, such as a remote GPU job that costs money. It describes the missing work, checks the host's approval, records every submission durably, and publishes verified results. The host keeps its credentials, prices, spending limits and consent.
 
 Everything here ran against simulated providers. No live service, account or charge was involved, and a live trial still needs its own authorized environment and budget.
 

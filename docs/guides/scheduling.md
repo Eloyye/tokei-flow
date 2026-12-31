@@ -1,8 +1,8 @@
-# M6 · Advanced interactive scheduling
+# Advanced Interactive Scheduling
 
-[Roadmap](../roadmap.md) · [Rust scheduling core](../../crates/tokeiflow/src/coordinator/scheduling.rs) · [Shared fixture](../../fixtures/scheduling-v1.json) · [Acceptance matrix](../verification/strategy.md#acceptance-matrix)
+[Documentation index](../README.md) · [Roadmap](../roadmap.md) · [Rust scheduling core](../../crates/tokeiflow/src/coordinator/scheduling.rs) · [Shared fixture](../../fixtures/scheduling-v1.json) · [Acceptance matrix](../verification/strategy.md#acceptance-matrix)
 
-M6 adds four opt-in scheduling controls to [`Coordinator`](../../crates/tokeiflow/src/coordinator/mod.rs) while preserving all M1–M5 defaults, identity semantics, publication guards, and durable storage boundaries:
+TokeiFlow provides four opt-in scheduling controls on [`Coordinator`](../../crates/tokeiflow/src/coordinator/mod.rs) while preserving default identity semantics, publication guards, and durable storage boundaries:
 
 1. **Configurable named execution pools (Q43)** isolate interactive work from slow or saturated background work using independent concurrency limits, bounded queues, aging quanta, speculative caps, and dedicated host worker executors.
 2. **Dynamic 4-level priorities with starvation-free aging (Q40)** order queued demand across `Background`, `Normal`, `High`, and `Critical`, propagate demand urgency upward onto queued dependencies (priority inheritance), and bound wait time so lower-priority demand never starves under bursts.

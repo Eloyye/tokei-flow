@@ -5,8 +5,36 @@ build-backend = "maturin"
 [project]
 name = "tokeiflow"
 dynamic = ["version"]
-description = "Embeddable incremental computation engine"
+description = "Embeddable incremental and interactive computation engine in Rust with Python bindings"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "Eloy Gustavo Ye Luo" }]
 requires-python = ">=3.10"
+keywords = ["incremental", "computation", "dag", "caching", "interactive", "video"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Programming Language :: Rust",
+    "Topic :: Software Development :: Libraries",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://github.com/Eloyye/tokei-flow"
+Repository = "https://github.com/Eloyye/tokei-flow"
+Documentation = "https://github.com/Eloyye/tokei-flow/blob/main/docs/README.md"
+Changelog = "https://github.com/Eloyye/tokei-flow/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Eloyye/tokei-flow/issues"
 
 [tool.maturin]
 manifest-path = "crates/tokeiflow-python/Cargo.toml"
@@ -14,6 +42,8 @@ python-source = "python"
 module-name = "tokeiflow._native"
 locked = true
 include = [
+    { path = "LICENSE", format = "sdist" },
+    { path = "CHANGELOG.md", format = "sdist" },
     { path = "fixtures/*.json", format = "sdist" },
     { path = "python/check_wheel.py", format = "sdist" },
     { path = "python/examples/*.py", format = "sdist" },

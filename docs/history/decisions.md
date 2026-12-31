@@ -1,12 +1,15 @@
 # Decision register · RFC 0001 revision 0.2
 
-[Documentation index](../README.md) · [RFC](rfcs/0001-tokeiflow.md) · [Roadmap](roadmap.md)
+[Historical records](README.md) · [Documentation index](../README.md) · [RFC 0001](rfcs/0001-tokeiflow.md) · [Roadmap](../roadmap.md)
 
-The IDs refer to the 84 interview questions. The draft also used Q numbers for performance scenarios. Those are now named in the [measurement protocol](verification/strategy.md#measurement-protocol). This register records intent. The roadmap assigns delivery stages.
+> [!NOTE]
+> **Historical record.** This register preserves the 84 pre-implementation product interview decisions (RFC 0001 revision 0.2). All eight milestones (M0–M8) are now implemented in `v0.1.0` under the MIT License; see the [Roadmap](../roadmap.md) and [Documentation index](../README.md) for current capabilities.
+
+The IDs refer to the 84 interview questions. The draft also used Q numbers for performance scenarios. Those are now named in the [measurement protocol](../verification/strategy.md#measurement-protocol). This register records intent. The roadmap assigns delivery stages.
 
 **Reading the status column.** Required decisions apply when their capability ships. Proposed choices can change with evidence. Experimental items need trials. Deferred items sit outside the MVP. Excluded items stay outside the product. Context records a motivation or the close of a discussion.
 
-**Latest correction.** Q72 changed from D to **C** after Q79. The later instruction controls the policy. Q79's numbers survive as review references. There is no strict repository-wide percentage requirement. See [coverage policy](verification/strategy.md#coverage-policy).
+**Latest correction.** Q72 changed from D to **C** after Q79. The later instruction controls the policy. Q79's numbers survive as review references. There is no strict repository-wide percentage requirement. See [coverage policy](../verification/strategy.md#coverage-policy).
 
 ## 1 · Product direction
 

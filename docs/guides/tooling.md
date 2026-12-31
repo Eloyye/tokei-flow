@@ -1,8 +1,8 @@
-# M8 · Snapshots, comparison, profiling and the graph viewer
+# Developer Tooling: Snapshots, Profiling & Graph Viewer
 
-[Roadmap](../roadmap.md) · [Snapshots](../../crates/tokeiflow/src/snapshot.rs) · [Profiling](../../crates/tokeiflow/src/profile.rs) · [Command line](../../crates/tokeiflow-inspect/src/lib.rs) · [Shared fixture](../../fixtures/tooling-v1.json) · [Acceptance matrix](../verification/strategy.md#acceptance-matrix)
+[Documentation index](../README.md) · [Roadmap](../roadmap.md) · [Snapshots](../../crates/tokeiflow/src/snapshot.rs) · [Profiling](../../crates/tokeiflow/src/profile.rs) · [Command line](../../crates/tokeiflow-inspect/src/lib.rs) · [Shared fixture](../../fixtures/tooling-v1.json) · [Acceptance matrix](../verification/strategy.md#acceptance-matrix)
 
-M8 adds tools for a developer who asks one of these questions:
+TokeiFlow includes offline developer tools for answering three everyday diagnostic questions:
 
 | Question | Tool |
 |---|---|
@@ -10,7 +10,7 @@ M8 adds tools for a developer who asks one of these questions:
 | What feeds this node, and what depends on it? | `tokeiflow inspect --html` |
 | Which computation is slow, and is reuse working? | Profiling and `tokeiflow profile` |
 
-All of it is opt-in and local. Nothing is sent anywhere, and no tool changes what the engine runs or reuses. Stable releases, more platforms and more bindings were also reviewed and are [deferred](#deferred).
+All of it is opt-in and local. Nothing is sent anywhere, and no tool changes what the engine runs or reuses. See [Deferred items](#deferred) for capabilities intentionally held for post-0.1 releases.
 
 ## Example
 
@@ -133,10 +133,10 @@ Values appear only as hashes. A hash hides a value that is hard to guess. For a 
 
 | Item | Decision | What would change it |
 |---|---|---|
-| Stable or published releases (Q82) | Deferred. Crates keep `publish = false` and no compatibility is promised | A chosen license, a release owner, reviewed dependency notices, and a real application running on the current API |
+| Stable `1.0` & registry publication (Q82) | Deferred past `v0.1.0`. The project is MIT-licensed and tagged at `v0.1.0`, while crates keep `publish = false` and pre-1.0 APIs may evolve | A real application running on the current API and reviewed third-party notices for crates.io / PyPI distribution |
 | Windows and other platforms | Deferred. CI covers Linux and macOS | A user on that platform, CI for it, and a result store that does not depend on Unix file handling |
 | Bindings for other languages | Deferred. The [shared fixtures](../../fixtures/) already define the behavior a binding must match | An application that needs one and someone to maintain it |
-| Snapshots with values, restore or replay | Deferred. The [result store](M4-persistence.md) already recovers results after a restart | A host workflow, plus an answer for privacy, size and algorithm versions |
+| Snapshots with values, restore or replay | Deferred. The [result store](persistence.md) already recovers results after a restart | A host workflow, plus an answer for privacy, size and algorithm versions |
 | Experiment tracking, dashboards, live monitoring | Outside the scope (Q31) | None planned. Exported JSON can feed a host's own tools |
 
 ## Verification

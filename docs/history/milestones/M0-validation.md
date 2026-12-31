@@ -1,8 +1,8 @@
 # M0 investigation brief
 
-[Roadmap](../roadmap.md) · [RFC 0001](../rfcs/0001-tokeiflow.md) · [Acceptance strategy](../verification/strategy.md)
+[Historical records](../README.md) · [Roadmap](../../roadmap.md) · [RFC 0001](../rfcs/0001-tokeiflow.md) · [Verification strategy](../../verification/strategy.md)
 
-**Review packet available.** Read the [findings](M0-findings.md), [proposed architecture decision](../decisions/0001-m0-engine.md) and [reproduction notes](../../experiments/m0/README.md). This brief preserves the original scope.
+**Historical record.** Read the [findings](M0-findings.md), [accepted architecture decision](../decisions/0001-m0-engine.md) and [reproduction notes](../../../experiments/m0/README.md). This brief preserves the original M0 scope.
 
 **Decision to make.** Is a reusable manager justified by the behavior and maintenance cost of two real stages? If so, which Rust engine and Python boundary should M1 use?
 
@@ -58,7 +58,7 @@ Use an independent clean evaluation for deterministic final outputs. Compare pre
 
 Measure the original host and a narrow alternative that shares only the provisional lookup rule before attributing benefits to a new runtime. Estimate or prototype the local fix with fixtures. Label estimates. Record new dependencies, adapter lines, retained stage-specific state and the steps needed to register the second stage.
 
-Separate planner time from storage, execution, binding overhead and end-to-end feedback. Compare identical traces on the same machine. Record machine, build, seed, sampling method, warm-up count and repetitions. Report medians and tail latency alongside raw counts. Use the [measurement protocol](../verification/strategy.md#measurement-protocol) for stable microbenchmarks. Never infer GPU charges from logical sample counts.
+Separate planner time from storage, execution, binding overhead and end-to-end feedback. Compare identical traces on the same machine. Record machine, build, seed, sampling method, warm-up count and repetitions. Report medians and tail latency alongside raw counts. Use the [measurement protocol](../../verification/strategy.md#measurement-protocol) for stable microbenchmarks. Never infer GPU charges from logical sample counts.
 
 ### Engine comparison
 

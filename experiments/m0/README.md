@@ -1,12 +1,15 @@
-# M0 probes
+# M0 Baseline Probes
 
-[Findings](../../docs/milestones/M0-findings.md) · [Architecture recommendation](../../docs/decisions/0001-m0-engine.md)
+[Project README](../../README.md) · [M0 Findings](../../docs/history/milestones/M0-findings.md) · [ADR 0001](../../docs/history/decisions/0001-m0-engine.md)
 
-These are bounded experiments. The graph shape, data types and test instrumentation are specific to the fixtures. Nothing here is the M1 library, a production patch or a distributable package. Run from this directory. Replay scripts overwrite their named result files. Copy the directory first to retain the original measurements.
+> [!NOTE]
+> **Archived M0 experiment.** This directory preserves the standalone feasibility probes, traces, and recorded measurements that informed [ADR 0001](../../docs/history/decisions/0001-m0-engine.md). It is explicitly excluded from the production Cargo workspace (`Cargo.toml`). The production library lives in [`crates/tokeiflow`](../../crates/tokeiflow/README.md).
+
+These are bounded experiments whose graph shape, data types, and test instrumentation are specific to the M0 fixtures. Run commands from this directory (`experiments/m0`). Replay scripts overwrite their named result files—copy the directory first if you want to retain the original recorded measurements.
 
 ## Standalone descriptor comparison
 
-Use Rust 1.95.0 and Python 3.15 for the recorded environment. No pb-tokei import is needed for this section.
+Use Rust 1.95.0 and Python 3.15 for the recorded environment. No `pb-tokei` import is needed for this section.
 
 ```sh
 cargo fetch --locked
@@ -92,3 +95,7 @@ PB_TOKEI_STATE_DIR="$work/state" "$work/Relocated.app/Contents/MacOS/Probe"
 ```
 
 This invokes the relocated app's backend entry point with an isolated interpreter and a real host sampler. It omits the desktop frontend, distribution signing, notarization and DMG installation.
+
+## License
+
+Licensed under the [MIT License](../../LICENSE).

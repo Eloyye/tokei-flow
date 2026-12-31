@@ -1,8 +1,8 @@
 # ADR 0001 · M0 engine and binding recommendation
 
-**Status** · **Accepted** (M0-Q1, M0-Q2, M0-Q3), 29 December 2026. M1 implemented and awaiting review.
+**Status** · **Accepted and implemented** (M0-Q1, M0-Q2, M0-Q3), 29 December 2026.
 
-[Investigation findings](../milestones/M0-findings.md) · [M1 architecture](../milestones/M1-core.md) · [Specifications](../rfcs/0001-tokeiflow.md) · [Reproduction](../../experiments/m0/README.md)
+[Historical records](../README.md) · [Investigation findings](../milestones/M0-findings.md) · [Core engine architecture](../../architecture/core-engine.md) · [RFC 0001](../rfcs/0001-tokeiflow.md) · [Reproduction](../../../experiments/m0/README.md)
 
 ## Accepted decisions
 
@@ -20,9 +20,9 @@ Keep separate evidence for fresh and decoded payloads until the adapter declares
 
 ## Comparison
 
-Both fixed-shape probes evaluated a calibration descriptor, two stage-specific inputs, a model and actual player identity for flights and events. A separate desired player identity determined whether strict reads were possible. The common driver owned historical and preview lookups, first-change reasons and simulated completion. Both produced the expected [13 decisions](../../experiments/m0/results/trace.csv) on both platforms. Planning had no worker interface.
+Both fixed-shape probes evaluated a calibration descriptor, two stage-specific inputs, a model and actual player identity for flights and events. A separate desired player identity determined whether strict reads were possible. The common driver owned historical and preview lookups, first-change reasons and simulated completion. Both produced the expected [13 decisions](../../../experiments/m0/results/trace.csv) on both platforms. Planning had no worker interface.
 
-[Release build measurements](../../experiments/m0/results/planning.csv) on the Apple M1, in microseconds for a sweep of 300 segments. Each cell gives p50 / p95.
+[Release build measurements](../../../experiments/m0/results/planning.csv) on the Apple M1, in microseconds for a sweep of 300 segments. Each cell gives p50 / p95.
 
 | Operation | Explicit graph | Salsa |
 |---|---:|---:|
@@ -31,9 +31,9 @@ Both fixed-shape probes evaluated a calibration descriptor, two stage-specific i
 | Edit one shot, then read all | 7.58 / 7.71 | 39.88 / 41.96 |
 | Change one landmark with equal effective geometry, then read all | 7.63 / 7.75 | 39.96 / 42.08 |
 
-Across the complete 1–3,000 segment runs, [peak process RSS](../../experiments/m0/results/memory.csv) was 2.42 MiB for explicit and 4.91 MiB for Salsa. This includes the process itself and transient allocations. It does not isolate retained graph memory.
+Across the complete 1–3,000 segment runs, [peak process RSS](../../../experiments/m0/results/memory.csv) was 2.42 MiB for explicit and 4.91 MiB for Salsa. This includes the process itself and transient allocations. It does not isolate retained graph memory.
 
-The [explicit probe](../../experiments/m0/src/explicit.rs) uses one reusable eight-node topology and a vector of input rows. It scans every row, using the graph to order and populate the two output descriptors. The [Salsa probe](../../experiments/m0/src/tracked.rs) creates tracked inputs for each segment and memoizes the resolved geometry and the two descriptor queries. That representation difference is part of the experiment. Neither probe runs numerical algorithms, hashes large data or implements a general runtime. The timing loops exclude the common history and explanation logic.
+The [explicit probe](../../../experiments/m0/src/explicit.rs) uses one reusable eight-node topology and a vector of input rows. It scans every row, using the graph to order and populate the two output descriptors. The [Salsa probe](../../../experiments/m0/src/tracked.rs) creates tracked inputs for each segment and memoizes the resolved geometry and the two descriptor queries. That representation difference is part of the experiment. Neither probe runs numerical algorithms, hashes large data or implements a general runtime. The timing loops exclude the common history and explanation logic.
 
 ## Why prefer explicit inputs
 

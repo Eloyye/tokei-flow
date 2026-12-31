@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "tokeiflow"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "blake3",
  "petgraph",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "tokeiflow-inspect"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "proptest",
  "serde",
@@ -588,7 +588,7 @@ dependencies = [
 
 [[package]]
 name = "tokeiflow-python"
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 dependencies = [
  "pyo3",
  "serde",
