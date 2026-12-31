@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!-- Nothing may be loaded or sent. The page works from its own bytes. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-RW4Blb3MR9uAjai0izmwAKgJeSwGm1D2W+uPjqa+dTg='; script-src 'sha256-DVQXI95jiR0/0tWQcUMIU8eeeuyw3ljbbo1DmKedRh4='; base-uri 'none'; form-action 'none'">
 <title>TokeiFlow graph</title>
 <style>
 :root {
@@ -153,7 +153,10 @@ const graph = data.graph ?? data.snapshot.graph;
 const records = new Map(Object.entries(data.snapshot?.nodes ?? {}));
 const profiles = new Map((data.profile?.nodes ?? []).map(entry => [entry.node, entry]));
 const definitions = new Map(graph.definitions.map(entry => [entry.kind, entry]));
-const slowest = Math.max(1, ...[...profiles.values()].map(entry => entry.run_total_ns));
+let slowest = 1;
+for (const entry of profiles.values()) {
+  if (entry.run_total_ns > slowest) slowest = entry.run_total_ns;
+}
 
 const version = v => `${v.major}.${v.minor}.${v.patch}`;
 const schema = s => `${s.name}@${version(s.version)}`;
@@ -183,7 +186,7 @@ const statusOf = record => {
   return typeof result === "string" ? result : Object.keys(result)[0];
 };
 const statusLabel = status => {
-  const [icon, color, word] = STATUS[status];
+  const [icon, color, word] = STATUS[status] ?? ["?", "muted", String(status)];
   const mark = el("span", `icon ${color}`, icon);
   mark.setAttribute("aria-hidden", "true");
   return el("span", "", mark, ` ${word}`);
@@ -207,18 +210,33 @@ const edges = graph.edges.map(edge => {
 });
 // Nodes arrive in topological order.
 for (const node of nodes) {
-  node.column = Math.max(0, ...node.up.map(edge => edge.from.column + 1));
+  let column = 0;
+  for (const edge of node.up) {
+    const next = edge.from.column + 1;
+    if (next > column) column = next;
+  }
+  node.column = column;
 }
 for (const node of nodes) {
   // Draw an input next to its first reader, not in one tall first column.
   if (!node.up.length && node.down.length) {
-    node.column = Math.min(...node.down.map(edge => edge.to.column)) - 1;
+    let first = Infinity;
+    for (const edge of node.down) {
+      if (edge.to.column < first) first = edge.to.column;
+    }
+    node.column = first - 1;
   }
 }
 const columns = [];
 for (const node of nodes) (columns[node.column] ??= []).push(node);
 const join = (a, b) => { a.right.push(b); b.left.push(a); };
-const reach = node => Math.max(node.column + 1, ...node.down.map(edge => edge.to.column));
+const reach = node => {
+  let far = node.column + 1;
+  for (const edge of node.down) {
+    if (edge.to.column > far) far = edge.to.column;
+  }
+  return far;
+};
 // Edges that skip columns share one waypoint per column, so they run between nodes and not
 // under them. Huge graphs go without, because the waypoints would outnumber the nodes.
 const routed = nodes.reduce((sum, node) => sum + reach(node) - node.column - 1, 0) <= 5000;
