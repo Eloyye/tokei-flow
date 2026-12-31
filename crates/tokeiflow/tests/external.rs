@@ -1738,11 +1738,13 @@ fn concurrent_dispatches_invoke_host_authority_at_most_once() -> TestResult {
     let external = ExternalCoordinator::open(
         MemoryJournal::new(),
         move |_: &ExternalProposal, _: &Approval| {
-            calls.fetch_add(1, Ordering::SeqCst);
+            if calls.fetch_add(1, Ordering::SeqCst) != 0 {
+                return Err("unexpected concurrent authorization".to_owned());
+            }
             let _ = entered_tx.send(());
             lock(&release_rx)
-                .recv()
-                .unwrap_or_else(|_| Err("channel closed".to_owned()))
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap_or_else(|_| Err("authorization was not released".to_owned()))
         },
     )?;
     external.register_backend("sim", Arc::new(sim.clone()))?;
