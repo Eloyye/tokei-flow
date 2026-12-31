@@ -9,11 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.1.1] - 2026-12-31
 
-The library itself is unchanged from 0.1.0.
-
 ### Added
 
 - Prebuilt Python wheels and a source distribution on each GitHub Release, with `SHA256SUMS`. The wheels cover CPython 3.10 to 3.15 on Linux (glibc 2.28+, x86-64 and arm64) and macOS (arm64), and each is tested installed before it is published.
+
+### Changed
+
+- The local store and `FileJournal` now require their reserved directories and files to belong to the current user, and refuse files with more than one hard link. ([#13](https://github.com/Eloyye/tokei-flow/pull/13))
+- Approval references must be nonblank, contain no control characters and fit in 512 bytes. A journal holding a record that breaks this, or that repeats a sequence number, no longer loads. ([#15](https://github.com/Eloyye/tokei-flow/pull/15))
+- Python journal adapters must keep a full load within 32 MiB of JSON, and backend estimates within 1 MiB. ([#15](https://github.com/Eloyye/tokei-flow/pull/15))
+
+### Security
+
+- The local store and `FileJournal` open files relative to a locked directory, so swapping a path for a symlink or FIFO can no longer redirect or block them. New directories and files are private to their owner, and existing reserved directories are tightened. ([#13](https://github.com/Eloyye/tokei-flow/pull/13))
+- Concurrent dispatches of one approval, or of the same work, ask the host's `DispatchAuthority` only once. ([#14](https://github.com/Eloyye/tokei-flow/pull/14))
+- `FileJournal` reloads from disk after a failed write, so the next commit can't drop submissions that were already saved. ([#15](https://github.com/Eloyye/tokei-flow/pull/15))
+- The offline HTML viewer allows only its own script and style by hash, escapes all embedded data, and handles large graphs. ([#16](https://github.com/Eloyye/tokei-flow/pull/16))
+- `Coordinator::verify_clean` no longer overflows the stack on deep graphs. ([#17](https://github.com/Eloyye/tokei-flow/pull/17))
 
 ## [0.1.0] - 2026-12-30
 
