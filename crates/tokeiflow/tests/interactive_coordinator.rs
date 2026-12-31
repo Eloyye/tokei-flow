@@ -1313,3 +1313,39 @@ fn preview_requests_finish_when_upstream_work_ends_without_a_result() -> TestRes
     assert!(snapshot.value.is_none());
     Ok(())
 }
+
+/// `verify_clean` must traverse deep dependency chains iteratively so valid graphs cannot
+/// trigger a call-stack overflow on bounded worker or host threads.
+#[test]
+fn verify_clean_handles_deep_chain_without_stack_overflow() -> TestResult {
+    const DEPTH: u32 = 3_000;
+    let mut b = GraphBuilder::with_workspace("deep-chain");
+    b.add_input_with_value("n0", 0_i64)?;
+    b.register_computation(
+        ComputationDefinition::builder::<i64>("inc", SemanticVersion::default())
+            .input::<i64>("x")
+            .build(|inv| Ok(*inv.get::<i64>("x")? + 1))?,
+    );
+    for i in 1..=DEPTH {
+        b.add_node(NodeBuilder::new(format!("n{i}"), "inc").bind("x", format!("n{}", i - 1)));
+    }
+    let graph = b.build()?;
+    let target = format!("n{DEPTH}");
+    let expected = ValueEnvelope::new(i64::from(DEPTH))?.artifact_id();
+    let coord = Coordinator::new(graph)?;
+
+    let handle = thread::Builder::new().stack_size(512 * 1024).spawn(
+        move || -> Result<Option<tokeiflow::ArtifactId>, String> {
+            let check = coord
+                .verify_clean(target.as_str())
+                .map_err(|e| e.to_string())?;
+            coord.shutdown();
+            Ok(check.clean_artifact)
+        },
+    )?;
+    let clean_artifact = handle
+        .join()
+        .map_err(|_| "verify_clean thread panicked")??;
+    assert_eq!(clean_artifact, Some(expected));
+    Ok(())
+}

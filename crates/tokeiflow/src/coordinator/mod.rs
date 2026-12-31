@@ -766,8 +766,7 @@ impl Coordinator {
             )
         };
 
-        let mut memo = BTreeMap::new();
-        let clean = evaluate_clean_isolated(&graph, &snapshot, &node_id, &mut memo);
+        let clean = evaluate_clean_isolated(&graph, &snapshot, &node_id);
         let (clean_outcome, clean_artifact, matches, mismatch_detail) = match clean {
             CleanNodeEval::Available(env) => {
                 let art = env.artifact_id();
@@ -2148,24 +2147,27 @@ fn evaluate_clean_isolated(
     graph: &DependencyGraph,
     snapshot: &InputSnapshot,
     node_id: &NodeId,
-    memo: &mut BTreeMap<NodeId, CleanNodeEval>,
 ) -> CleanNodeEval {
-    if let Some(existing) = memo.get(node_id) {
-        return existing.clone();
-    }
-    let Some(gn) = graph.node(node_id) else {
+    let Some(order) = graph.reachable_subgraph(node_id) else {
         return CleanNodeEval::Blocked;
     };
-    let result = match gn {
-        GraphNode::Input(inp) => match snapshot.get(&inp.id) {
-            Some(InputState::Available(env)) => CleanNodeEval::Available(env.clone()),
-            Some(InputState::Failed(f)) => CleanNodeEval::Failed(f.clone()),
-            _ => CleanNodeEval::Blocked,
-        },
-        GraphNode::Computation(comp) => evaluate_clean_comp(graph, snapshot, gn, comp, memo),
-    };
-    memo.insert(node_id.clone(), result.clone());
-    result
+    let mut memo: BTreeMap<NodeId, CleanNodeEval> = BTreeMap::new();
+    for id in order {
+        let Some(gn) = graph.node(&id) else {
+            memo.insert(id, CleanNodeEval::Blocked);
+            continue;
+        };
+        let result = match gn {
+            GraphNode::Input(inp) => match snapshot.get(&inp.id) {
+                Some(InputState::Available(env)) => CleanNodeEval::Available(env.clone()),
+                Some(InputState::Failed(f)) => CleanNodeEval::Failed(f.clone()),
+                _ => CleanNodeEval::Blocked,
+            },
+            GraphNode::Computation(comp) => evaluate_clean_comp(graph, snapshot, gn, comp, &memo),
+        };
+        memo.insert(id, result);
+    }
+    memo.remove(node_id).unwrap_or(CleanNodeEval::Blocked)
 }
 
 fn evaluate_clean_comp(
@@ -2173,7 +2175,7 @@ fn evaluate_clean_comp(
     snapshot: &InputSnapshot,
     gn: &GraphNode,
     comp: &crate::graph::ComputationNode,
-    memo: &mut BTreeMap<NodeId, CleanNodeEval>,
+    memo: &BTreeMap<NodeId, CleanNodeEval>,
 ) -> CleanNodeEval {
     let Some(def) = graph.definition(&comp.computation) else {
         return CleanNodeEval::Blocked;
@@ -2207,7 +2209,7 @@ fn evaluate_clean_comp(
                     }
                     continue;
                 }
-                match evaluate_clean_isolated(graph, snapshot, up_id, memo) {
+                match memo.get(up_id).cloned().unwrap_or(CleanNodeEval::Blocked) {
                     CleanNodeEval::Available(env) => {
                         inputs.insert(port_name.clone(), ResolvedPortValue::Available(env));
                     }
