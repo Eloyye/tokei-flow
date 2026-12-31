@@ -12,6 +12,7 @@ use rustix::fs::{
     openat, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
+use rustix::process::geteuid;
 
 use super::{MAX_INDEX, MAX_OBJECT, StorageAdapter, invalid};
 use crate::Digest;
@@ -70,6 +71,10 @@ impl Files {
         if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
             return Err(invalid("expected a directory without symlinks"));
         }
+        // Tightening modes cannot make a directory private if another account owns it.
+        if stat.st_uid != geteuid().as_raw() {
+            return Err(invalid("storage directory belongs to another user"));
+        }
         flock(&directory, FlockOperation::NonBlockingLockExclusive)?;
         if Mode::from_raw_mode(stat.st_mode).intersects(NON_OWNER_MODE) {
             fchmod(&directory, PRIVATE_DIR_MODE)?;
@@ -113,6 +118,8 @@ impl Files {
         })?;
         let stat = fstat(&fd)?;
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_uid != geteuid().as_raw()
+            || stat.st_nlink != 1
             || u64::try_from(stat.st_size)
                 .ok()
                 .is_none_or(|len| len > limit)
@@ -150,12 +157,12 @@ impl Files {
             OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             PRIVATE_FILE_MODE,
         )?;
-        let staged_stat = fstat(&fd)?;
         let mut file = File::from(fd);
         let result = (|| {
+            let staged_stat = fstat(&file)?;
             file.write_all(bytes)?;
             file.sync_all()?;
-            drop(file);
+            // Keep the inode alive through rename so its number cannot be recycled.
             if self.read_at("pending", bytes.len() as u64, Some(&staged_stat))? != bytes {
                 return Err(invalid("staged bytes did not verify"));
             }
