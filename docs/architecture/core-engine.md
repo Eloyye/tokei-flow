@@ -1,62 +1,61 @@
-# M1 · Core incremental computation engine
+# Core Engine Architecture
 
-[Documentation index](../../README.md) · [RFC 0001](../rfcs/0001-tokeiflow.md) · [ADR 0001](../decisions/0001-m0-engine.md) · [M1 findings](M1-findings.md)
-
-**Status:** Implemented in the standalone Rust workspace. Product owner review is pending before M2.
+[Documentation index](../README.md) · [RFC 0001](../history/rfcs/0001-tokeiflow.md) · [ADR 0001](../history/decisions/0001-m0-engine.md) · [M1 findings](../history/milestones/M1-findings.md)
 
 ## 1. Workspace and module structure
 
-TokeiFlow M1 is structured as a Rust 2024 virtual Cargo workspace (`Cargo.toml`, `rust-version = "1.88"`, `unsafe_code = "forbid"`) containing a single focused library crate `crates/tokeiflow`. The historical M0 investigation lives in `experiments/m0` and is explicitly excluded from the production workspace so `salsa`, PyO3 probes, and M0 fixtures cannot leak into the core library or `Cargo.lock`.
+TokeiFlow is structured as a Rust 2024 virtual Cargo workspace (`Cargo.toml`, `rust-version = "1.88"`, `unsafe_code = "forbid"`) with three member crates (`tokeiflow`, `tokeiflow-inspect`, and `tokeiflow-python`). The default Cargo member is the standalone core library [`crates/tokeiflow`](../../crates/tokeiflow/Cargo.toml), which compiles and passes its tests with zero Python dependencies. Historical M0 probes live in [`experiments/m0`](../../experiments/m0/README.md) and are excluded from the workspace.
 
 ```text
-crates/tokeiflow/
-├── src/
-│   ├── lib.rs           # Public facade, rustdoc overview, re-exports
-│   ├── id.rs            # TargetId, NodeId, WorkspaceId, SemanticVersion, Revision,
-│   │                    #   Generation, AttemptId, Digest, ComputationKey, ArtifactId, PlanId
-│   ├── value.rs         # ValueSchema, CanonicalEncoder, FlowValue, DynamicValue,
-│   │                    #   ValueEnvelope, EquivalenceContract, Canonicalizer
-│   ├── input.rs         # Four-state InputState<T>, UnavailabilityReason, FailureInfo, InputSnapshot
-│   ├── error.rs         # Actionable typed diagnostics (IdentityError, GraphError, ComputationError, EvalError)
-│   ├── decision.rs      # Pure, allocation-free, Kani-verified decision predicates
-│   ├── computation.rs   # ComputationDefinition, PortSpec, PortKind, Scope, CachePolicy, Parameters, Invocation
-│   ├── graph.rs         # petgraph-backed DependencyGraph, GraphBuilder, validation, reachable subgraphs
-│   ├── catalog.rs       # In-memory Catalog, DependencyEvidence, conflict quarantine, inspection
-│   ├── explain.rs       # Structured Plan, EvaluationExplanation, ReuseSource, MissReason, BlockReason, PrunedEdge
-│   └── engine.rs        # Demand-driven Engine: input updates, side-effect-free planning, synchronous evaluation
-├── examples/
-│   ├── basic_incremental.rs  # Scenario A runnable walkthrough
-│   └── video_pipeline.rs     # Scenario D 8-stage video analysis walkthrough
-├── benches/
-│   └── engine_benchmarks.rs  # Reproducible 15-workload release benchmark suite
-└── tests/
-    ├── common/reference_oracle.rs  # Independent clean-run reference evaluator
-    ├── acceptance_scenarios.rs     # Scenarios A–G + M0 13-step trace replay
-    ├── catalog_lifecycle.rs        # Invalidation, quarantine, provenance and attempt IDs
-    ├── graph_validation.rs         # Declaration errors and deep cycle diagnostics
-    ├── plan_identity.rs            # Deferred work, blocked requests and undo
-    ├── identity_and_contracts.rs   # A05 key sensitivity, canonical encoding, policies, serde export
-    └── proptest_differential.rs    # Randomized DAG + edit/undo differential verification
+crates/
+├── tokeiflow/                  # Standalone safe-Rust core library
+│   ├── src/
+│   │   ├── lib.rs              # Public facade, rustdoc overview, re-exports
+│   │   ├── id.rs               # TargetId, NodeId, WorkspaceId, SemanticVersion, Revision,
+│   │   │                       #   Generation, AttemptId, Digest, ComputationKey, ArtifactId, PlanId
+│   │   ├── value.rs            # ValueSchema, CanonicalEncoder, FlowValue, DynamicValue,
+│   │   │                       #   ValueEnvelope, EquivalenceContract, Canonicalizer
+│   │   ├── input.rs            # Four-state InputState<T>, UnavailabilityReason, FailureInfo, InputSnapshot
+│   │   ├── error.rs            # Typed diagnostics (IdentityError, GraphError, ComputationError, EvalError, CoordinatorError)
+│   │   ├── decision.rs         # Pure, allocation-free, Kani-verified decision predicates (core, coordinator, scheduling, external)
+│   │   ├── computation.rs      # ComputationDefinition, PortSpec, PortKind, Scope, CachePolicy, Parameters, Invocation
+│   │   ├── graph.rs            # petgraph-backed DependencyGraph, GraphBuilder, validation, reachable subgraphs
+│   │   ├── catalog.rs          # In-memory Catalog, DependencyEvidence, conflict quarantine, retention budgets, inspection
+│   │   ├── explain.rs          # Structured Plan, EvaluationExplanation, ReuseSource, MissReason, BlockReason, PrunedEdge
+│   │   ├── engine.rs           # Demand-driven synchronous Engine: input updates, planning, evaluation
+│   │   ├── coordinator/        # Authoritative interactive Coordinator, pools, dynamic priorities, transient scopes, prefetch
+│   │   ├── executor.rs         # ExecutionAdapter (ThreadPoolExecutor, ManualExecutor), CancellationToken, ProgressReporter
+│   │   ├── clock.rs            # Clock abstraction (SystemClock, ManualClock)
+│   │   ├── policy.rs           # ExecutionPolicy, SupersessionPolicy, ReadMode, RetryPolicy, PoolConfig, Priority
+│   │   ├── preview.rs          # Bounded LRU PreviewCache isolated from authoritative Catalog
+│   │   ├── storage/            # Optional (`storage` feature) durable StorageAdapter and local file store
+│   │   ├── temporal/           # TemporalIndex, sampling grids, worker capability planning, manifest assembly
+│   │   ├── external/           # ExternalCoordinator, proposals, approvals, durable submission journals, recovery
+│   │   ├── snapshot.rs         # ProvenanceSnapshot capture and SnapshotComparison diffing
+│   │   └── profile.rs          # Opt-in per-node execution, queue, and reuse profiling
+│   ├── examples/               # Runnable Rust walkthroughs and synthetic trials
+│   ├── benches/                # Reproducible release benchmark suites
+│   └── tests/                  # Acceptance, differential proptest, persistence, scheduling, temporal, external, and tooling suites
+├── tokeiflow-inspect/          # Read-only offline CLI (`tokeiflow`) and HTML graph viewer
+└── tokeiflow-python/           # PyO3/maturin native extension (`tokeiflow._native`)
 ```
 
-### Dependency justifications
+### Core dependency justifications
 
-| Crate | Scope | Version | Responsibility |
-|---|---|---|---|
-| `petgraph` (`default-features = false, features = ["std"]`) | Runtime | `0.8.3` | Directed graph storage (`DiGraph`), neighbor traversal, and reachability (accepted in ADR 0001 / M0-Q1). |
-| `blake3` | Runtime | `1.8.9` | Fast, deterministic, cryptographic-strength persistent digest with domain separation (`Hasher::new_derive_key`). |
-| `thiserror` | Runtime | `2.0.27` | Ergonomic `std::error::Error` and `Display` derivation for typed diagnostics. |
-| `serde` (optional feature `serde`) | Optional | `1.0.230` | Optional serialization of identities, plans, explanations, and inspection snapshots for future CLI/Python tooling. |
-| `proptest` | Dev-only | `1.12.0` | Property-based and differential testing across randomized DAGs and edit traces (Q63). |
-| `serde_json` | Dev-only | `1.0.157` | JSON round-trip verification of structured inspection and explanation exports. |
-
-No database, async runtime, Python binding, or `pb-tokei` dependency exists in M1.
+| Crate | Scope | Responsibility |
+|---|---|---|
+| `petgraph` (`default-features = false, features = ["std"]`) | Runtime | Directed graph storage (`DiGraph`), neighbor traversal, and reachability ([ADR 0001](../history/decisions/0001-m0-engine.md)). |
+| `blake3` | Runtime | Fast, deterministic, cryptographic-strength persistent digest with domain separation (`Hasher::new_derive_key`). |
+| `thiserror` | Runtime | Ergonomic `std::error::Error` and `Display` derivation for typed diagnostics. |
+| `serde` (optional feature `serde`) | Optional | Serialization of identities, plans, explanations, snapshots, and profiles for CLI and cross-language interchange. |
+| `serde_json`, `rustix` (optional feature `storage`, Unix) | Optional | Durable index/payload encoding and atomic filesystem locking and syncing for the local file store. |
+| `proptest`, `tempfile`, `serde_json` | Dev-only | Property-based differential testing against independent oracles and persistence recovery tests. |
 
 ## 2. Typing strategy: compile-time ergonomics vs runtime validation
 
-Heterogeneous computation graphs must combine nodes of different domain types (integers, strings, calibration structures, ball paths, optional player tracks) and remain compatible with future cross-language consumers (Python in M2) and durable persistence (M4).
+Heterogeneous computation graphs must combine nodes of different domain types (integers, strings, calibration structures, ball paths, optional player tracks) and remain compatible with cross-language consumers (Python) and durable persistence.
 
-TokeiFlow M1 adopts a **two-layer hybrid design**:
+TokeiFlow adopts a **two-layer hybrid design**:
 
 1. **Language-independent runtime schema layer (`ValueSchema` + `ValueEnvelope` + `DynamicValue`).**
    - Every value carries a stable, versioned `ValueSchema { name, version }` rather than Rust's unstable `std::any::TypeId`.
@@ -152,13 +151,14 @@ The v2 plan ID binds the snapshot revision, reachable input states and schemas, 
 
 `Engine::inspect_provenance` checks the requested node and its upstream bindings against the current snapshot on demand. It returns `None` for stale, missing or quarantined bindings. An unrelated edit leaves valid branches inspectable. The engine can retain prior bindings internally for change pruning.
 
-## 6. Explicit M1 exclusions
+## 6. Companion subsystems
 
-Per RFC 0001 and the M1 specification, the following are intentionally omitted from M1:
-- Python bindings and maturin packaging (M2)
-- Standalone developer CLI binary (M2)
-- Async coordinator, concurrent execution pools, reactive subscriptions, cancellation, retries, and provisional preview runtime (M3/M6)
-- Persistent disk/database storage, eviction budgets, and crash recovery (M4)
-- Temporal frame-set arithmetic and partial inference assembly (M5)
-- External/cloud execution authorization and job journals (M7)
-- `pb-tokei` integration or media decoding
+Additional capabilities built on this core are documented in dedicated guides:
+
+- [Python integration and offline CLI](../guides/python.md)
+- [Interactive coordinator, previews, and async execution](../guides/interactive-coordinator.md)
+- [Durable result storage](../guides/persistence.md)
+- [Temporal planning and assembly](../guides/temporal.md)
+- [Advanced interactive scheduling](../guides/scheduling.md)
+- [Authorized external execution](../guides/external-execution.md)
+- [Snapshots, profiling, and the offline graph viewer](../guides/tooling.md)

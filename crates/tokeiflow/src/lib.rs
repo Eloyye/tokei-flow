@@ -1,6 +1,6 @@
-//! TokeiFlow — embeddable incremental computation engine for interactive video analysis.
+//! TokeiFlow — embeddable incremental and interactive computation engine for video analysis.
 //!
-//! M1 delivers the standalone, language-independent Rust computation core:
+//! `tokeiflow` provides the standalone, safe-Rust (`unsafe_code = "forbid"`) computation core:
 //! - Explicit computation definitions with semantic versions, named typed ports,
 //!   parameters, scope, caching policy, and equivalence contracts.
 //! - Validated directed acyclic [`DependencyGraph`] backed by `petgraph` with
@@ -13,6 +13,13 @@
 //! - Side-effect-free [`Engine::plan`] and demand-driven synchronous
 //!   [`Engine::evaluate`] with change pruning, historical reuse, conflict
 //!   quarantine, and structured typed explanations.
+//! - Interactive [`Coordinator`] with concurrent host workers, reactive subscriptions,
+//!   `Future` requests, generation-guarded publication, opt-in provisional previews,
+//!   named execution pools, dynamic priorities with aging, isolated transient preview
+//!   scopes, and bounded speculative prefetch.
+//! - Optional durable result storage (`storage` feature), temporal coverage planning
+//!   and assembly ([`temporal`]), authorized external execution ([`ExternalCoordinator`]),
+//!   and provenance snapshots and profiling ([`ProvenanceSnapshot`], [`ProfileReport`]).
 //!
 //! # Quick Example
 //!

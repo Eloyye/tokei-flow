@@ -1,39 +1,27 @@
-# M2 · Python integration
+# Python Integration Guide
 
-[Roadmap](../roadmap.md) · [RFC interfaces](../rfcs/0001-tokeiflow.md#6-public-interfaces) · [Verification](../verification/strategy.md)
+[Documentation index](../README.md) · [Interactive coordinator](interactive-coordinator.md) · [Developer tooling](tooling.md) · [Verification](../verification/strategy.md)
 
-**Status**  The synchronous adapter and developer tools are implemented on top of M1 (6b1c63f). Linux x86-64 checks are recorded below. The macOS arm64 wheel and workspace checks remain open.
-
-## Session handoff
-
-1. Check `git status -sb` and `git log --oneline 6b1c63f..HEAD`. The binding, tests, CLI and verification scripts live in this repository. Historical probes under `experiments/m0` are separate.
-2. The outstanding platform check needs a native arm64 Mac or the macOS jobs in [CI](../../.github/workflows/ci.yml). Verify the runner architecture and run the clean wheel check on CPython 3.10 and 3.15. Record versions, results and any fixes here. M0's prototype results do not establish M2 compatibility.
-3. Review the synchronous boundary and evidence before deciding whether to start M3. No package publication, host integration, background workers, asynchronous subscriptions or persistence are part of this change.
-
-On the original cloud machine the Rust tools live in `/workspace`. The bundled CPython reports a stale build-time library directory. For direct Cargo workspace linking on that machine use the actual library directory.
-
-```sh
-export CARGO_HOME=/workspace/.cargo RUSTUP_HOME=/workspace/.rustup
-export PATH="/workspace/.cargo/bin:$PWD/.venv/bin:$PATH"
-export PYO3_PYTHON="$(command -v python)"
-export LIBRARY_PATH="$(python -c 'import sys; print(sys.base_prefix)')/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
-export LD_LIBRARY_PATH="$LIBRARY_PATH${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-```
-
-Maturin selects extension-module linking itself. Unset `PYO3_PYTHON` when switching interpreters for wheel tests. A fresh checkout can use the standard setup below.
+The `tokeiflow` Python package wraps the Rust core with both a synchronous `Engine` and an `asyncio`-compatible interactive `Coordinator`, along with durable storage, temporal planning, scheduling, external execution, and the offline `tokeiflow` CLI. This guide covers installation, graph registration, value types, error handling, and synchronous evaluation. For interactive coordination, see [Interactive Coordinator & Previews](interactive-coordinator.md).
 
 ## Installation and verification
 
-Use Rust 1.88+ and conventional GIL-enabled CPython with venv support. The tree has no Python runtime dependencies. From the repository root run
+Use Rust 1.88+ and conventional GIL-enabled CPython 3.10+ with `venv` support on Linux x86-64 or macOS arm64. The Python package has zero third-party runtime dependencies. From the repository root:
 
 ```sh
 python3 -m venv .venv
 . .venv/bin/activate
+python -m pip install .
+```
+
+To build a locked release wheel and run the isolated end-to-end verification suite:
+
+```sh
 python -m pip install maturin==1.17.3
 python python/check_wheel.py
 ```
 
-[check_wheel.py](../../python/check_wheel.py) builds a locked release wheel, installs it into a new venv with `--no-index --no-deps`, runs the installed-package tests and standalone example in isolated mode, and compares the installed and native inspector outputs. The temporary environment is removed on exit. To use the package interactively, run `python -m pip install .` in the activated environment.
+[`check_wheel.py`](../../python/check_wheel.py) builds a locked release wheel, installs it into a new venv with `--no-index --no-deps`, runs the installed-package tests and standalone examples in isolated mode, and compares the installed and native inspector outputs. The temporary environment is removed on exit.
 
 ```sh
 cargo fmt --all -- --check
@@ -47,7 +35,7 @@ ruff check python
 mypy --strict python/tokeiflow
 ```
 
-The default Cargo member remains the standalone Rust core. The full workspace includes PyO3 and requires a linkable Python installation. The inspector and Python adapter enable the core's `serde` feature. The dedicated core command above exercises the independent configuration.
+The default Cargo member remains the standalone Rust core. The full workspace includes PyO3 and requires a linkable Python installation. The inspector and Python adapter enable the core's `serde` and `storage` features. The dedicated core command above exercises the independent configuration.
 
 ## Register an existing algorithm
 
@@ -116,7 +104,7 @@ python -I python/examples/basic_incremental.py --export | cargo run --locked -q 
 
 Both commands use the same [Rust inspector](../../crates/tokeiflow-inspect/src/lib.rs). Pass a file name in place of `-` for an existing export. Python's `engine.export_graph()` and Rust's `tokeiflow_inspect::export(engine.inspect_graph())` produce a version 1 JSON document containing structural metadata only. Names, selections, scopes and parameter keys are visible. Input, parameter and result values are omitted.
 
-The reader caps a graph export at 1 MiB and checks version, identifiers, counts, definitions, required bindings, schemas, workspace and topological order before filtering. `--target` selects a dependency closure and `--json` emits another inspectable document. Invalid input or usage exits with code 2. The CLI never runs a callback, imports an application or writes to the input file. Plans and explanations require the live engine because exports omit values and cache state. The [M8 guide](M8-tooling.md) covers snapshots, profiles, comparison and the HTML viewer.
+The reader caps a graph export at 1 MiB and checks version, identifiers, counts, definitions, required bindings, schemas, workspace and topological order before filtering. `--target` selects a dependency closure and `--json` emits another inspectable document. Invalid input or usage exits with code 2. The CLI never runs a callback, imports an application or writes to the input file. Plans and explanations require the live engine because exports omit values and cache state. The [developer tooling guide](tooling.md) covers snapshots, profiles, comparison and the HTML viewer.
 
 ## Verification evidence
 

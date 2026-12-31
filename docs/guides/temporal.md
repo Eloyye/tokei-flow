@@ -1,6 +1,6 @@
-# M5 · Temporal planning and assembly
+# Temporal Planning & Assembly
 
-[Contract and worked examples](../architecture/temporal-computation.md) · [Rust API](../../crates/tokeiflow/src/temporal/mod.rs) · [Shared fixture](../../fixtures/temporal-v1.json) · [Acceptance matrix](../verification/strategy.md#acceptance-matrix)
+[Documentation index](../README.md) · [Contract and worked examples](../architecture/temporal-computation.md) · [Rust API](../../crates/tokeiflow/src/temporal/mod.rs) · [Shared fixture](../../fixtures/temporal-v1.json) · [Acceptance matrix](../verification/strategy.md#acceptance-matrix)
 
 Use a `TemporalIndex` inside a host adapter when a single graph computation manages many observations. It indexes validated manifests in memory. The host owns the media, model, payloads, worker calls and publication. Existing graph evaluation, durable storage and sampling defaults are unchanged.
 

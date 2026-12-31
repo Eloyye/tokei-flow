@@ -5,10 +5,11 @@ default-members = ["crates/tokeiflow"]
 exclude = ["experiments/m0", "experiments/m0/binding"]
 
 [workspace.package]
-version = "0.1.0-alpha.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 authors = ["TokeiFlow Contributors"]
+license = "MIT"
 repository = "https://github.com/Eloyye/tokei-flow"
 publish = false
 
