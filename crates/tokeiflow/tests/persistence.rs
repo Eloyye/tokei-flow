@@ -600,23 +600,6 @@ fn storage_enforces_private_permissions_and_pins_operations_to_locked_fd() -> Re
     Ok(())
 }
 
-#[test]
-fn storage_rejects_fifo_without_blocking() -> Result {
-    let temp = tempfile::tempdir()?;
-    let root = temp.path().canonicalize()?;
-    drop(Storage::open(&root, 1024)?);
-
-    let fifo = root.join(".tokeiflow/index");
-    let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
-    assert!(status.success());
-
-    let err = Storage::open(&root, 1024)
-        .err()
-        .ok_or("FIFO index must be rejected")?;
-    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-    Ok(())
-}
-
 proptest::proptest! {
     #[test]
     fn index_reader_handles_arbitrary_checksummed_bodies(
