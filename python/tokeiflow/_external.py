@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
+import threading
 import weakref
 from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, Literal, Protocol
@@ -211,6 +212,7 @@ class ExternalCoordinator:
         if not callable(authority):
             raise TypeError("authority must be callable")
         path = os.fspath(journal) if isinstance(journal, (str, os.PathLike)) else None
+        self._lock = threading.Lock()
         self._host = _Host(None if path is not None else journal, authority)
         self._native = _native.NativeExternalCoordinator(
             weakref.ref(self._host), path, manual_clock
@@ -218,8 +220,17 @@ class ExternalCoordinator:
 
     def register_backend(self, name: str, backend: ExternalBackend) -> None:
         """Register a backend. Use the same name after a restart to reconcile its jobs."""
-        self._native.register_backend(name)
-        self._host.backends[name] = _Backend(backend)
+        wrapped = _Backend(backend)
+        with self._lock:
+            if name in self._host.backends:
+                self._native.register_backend(name)
+                return
+            self._host.backends[name] = wrapped
+            try:
+                self._native.register_backend(name)
+            except BaseException:
+                self._host.backends.pop(name, None)
+                raise
 
     def propose(
         self,
