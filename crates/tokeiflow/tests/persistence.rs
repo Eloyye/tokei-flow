@@ -538,6 +538,85 @@ fn host_value_codec_requires_explicit_registration_on_reopen() -> Result {
     Ok(())
 }
 
+#[test]
+fn storage_enforces_private_permissions_and_pins_operations_to_locked_fd() -> Result {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir()?;
+    let base = temp.path().canonicalize()?;
+    let root = base.join("workspace");
+    let cache = root.join(".tokeiflow");
+
+    // Pre-create an overly permissive reserved directory to verify tightening on open.
+    fs::create_dir_all(&cache)?;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o755))?;
+
+    let store = Storage::open(&root, 4096)?;
+    assert_eq!(
+        fs::symlink_metadata(&cache)?.permissions().mode() & 0o777,
+        0o700
+    );
+
+    let mut engine = Engine::with_storage(
+        graph("priv", CachePolicy::Persistent, &Arc::default())?,
+        store.clone(),
+    );
+    engine.evaluate("b")?;
+
+    let index = cache.join("index");
+    assert_eq!(
+        fs::symlink_metadata(&index)?.permissions().mode() & 0o777,
+        0o600
+    );
+    let blob = cache.join(format!(
+        "{}.blob",
+        store.inspect().entries[0].object.to_hex()
+    ));
+    assert_eq!(
+        fs::symlink_metadata(&blob)?.permissions().mode() & 0o777,
+        0o600
+    );
+
+    // Rename the parent directory while the store is open and replace the original path
+    // with a symlink to a decoy directory. Operations must remain pinned to the original fd.
+    let moved = base.join("moved-workspace");
+    let decoy = base.join("decoy");
+    fs::create_dir_all(decoy.join(".tokeiflow"))?;
+    fs::rename(&root, &moved)?;
+    symlink(&decoy, &root)?;
+
+    engine.set_input("a", 9_i64)?;
+    assert_eq!(engine.evaluate_as::<i64>("b")?.value, 18);
+    assert!(!decoy.join(".tokeiflow/index").exists());
+    drop(engine);
+    drop(store);
+
+    // Opening through the symlinked parent must be rejected.
+    assert!(Storage::open(&root, 4096).is_err());
+
+    // The moved directory holds the committed private index and blobs.
+    let reopened = Storage::open(&moved, 4096)?;
+    assert_eq!(reopened.inspect().entries.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn storage_rejects_fifo_without_blocking() -> Result {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    drop(Storage::open(&root, 1024)?);
+
+    let fifo = root.join(".tokeiflow/index");
+    let status = std::process::Command::new("mkfifo").arg(&fifo).status()?;
+    assert!(status.success());
+
+    let err = Storage::open(&root, 1024)
+        .err()
+        .ok_or("FIFO index must be rejected")?;
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    Ok(())
+}
+
 proptest::proptest! {
     #[test]
     fn index_reader_handles_arbitrary_checksummed_bodies(
